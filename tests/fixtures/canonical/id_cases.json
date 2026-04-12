@@ -1,0 +1,3 @@
+{
+  "valid_prefixes": ["dir_", "plan_rev_", "task_", "run_", "dispatch_", "checkpoint_"]
+}

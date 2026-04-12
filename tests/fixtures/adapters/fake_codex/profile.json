@@ -1,0 +1,4 @@
+{
+  "adapter": "fake_codex",
+  "supports": ["launch_run", "poll_run", "collect_logs", "collect_artifacts"]
+}
