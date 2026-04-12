@@ -17,7 +17,9 @@ CREATE TABLE IF NOT EXISTS raw_inputs (
     content TEXT NOT NULL,
     conversation_ref TEXT,
     received_at TEXT NOT NULL,
-    content_hash TEXT NOT NULL UNIQUE
+    content_hash TEXT NOT NULL,
+    time_bucket TEXT NOT NULL,
+    dedupe_key TEXT NOT NULL UNIQUE
 );
 
 CREATE TABLE IF NOT EXISTS changesets (

@@ -6,6 +6,7 @@ from enum import Enum
 class RuntimeObjectType(str, Enum):
     DIRECTIVE = "Directive"
     PLAN_REVISION = "PlanRevision"
+    REQUIREMENT_LEDGER = "RequirementLedger"
     PHASE = "Phase"
     TASK = "Task"
     DISPATCH_INTENT = "DispatchIntent"

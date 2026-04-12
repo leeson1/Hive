@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterable, List, Optional
 
-from hive_control_plane.packages.changesets.models import ArtifactMetadataDelta, ChangeDelta, ChangeSet, CompilationBatchDelta, OutboxEvent
+from hive_control_plane.packages.changesets.models import ArtifactMetadataDelta, ChangeDelta, ChangeSet, CompilationBatchDelta, LockDelta, OutboxEvent
 from hive_control_plane.packages.ids_and_enums.enums import (
     ArtifactStatus,
     ArtifactType,
@@ -17,6 +17,81 @@ from hive_control_plane.packages.schema_validation.commands import CommandEnvelo
 
 
 class PlanningHandler(CommandSupport):
+    TERMINAL_TASK_STATUSES = {"accepted", "cancelled", "archived", "superseded"}
+
+    def _plan_tasks(self, plan_revision_id: str) -> List[Dict[str, Any]]:
+        return [
+            item
+            for item in self.store.list_runtime_objects(RuntimeObjectType.TASK.value)
+            if item.get("plan_revision_id") == plan_revision_id
+        ]
+
+    def _plan_phases(self, plan_revision_id: str) -> List[Dict[str, Any]]:
+        return [
+            item
+            for item in self.store.list_runtime_objects(RuntimeObjectType.PHASE.value)
+            if item.get("plan_revision_id") == plan_revision_id
+        ]
+
+    def _requirement_entry(
+        self,
+        *,
+        directive: Dict[str, Any],
+        task: Dict[str, Any],
+        previous_requirement_ids: Iterable[str] = (),
+    ) -> Dict[str, Any]:
+        return {
+            "requirement_id": make_id("requirement"),
+            "description": directive["content"],
+            "source": {"type": "directive", "ref": directive["object_id"]},
+            "acceptance": list(task.get("done_criteria", [])),
+            "validation": list(task.get("validation_method", [])),
+            "status": "planned",
+            "priority": directive.get("priority", "normal"),
+            "scope_tags": list(task.get("scope", [])),
+            "derived_from_requirement_ids": list(previous_requirement_ids),
+            "planned_task_ids": [task["object_id"]],
+            "covered_by_task_ids": [],
+            "accepted_by_acceptance_ids": [],
+            "coverage_evidence": {
+                "artifacts": [],
+                "validations": [],
+                "acceptances": [],
+                "handoffs": [],
+            },
+            "superseded_by_requirement_id": None,
+        }
+
+    def _requirement_ledger(
+        self,
+        *,
+        plan_revision_id: str,
+        directive: Dict[str, Any],
+        task: Dict[str, Any],
+        previous_ledger: Optional[Dict[str, Any]] = None,
+        previous_requirement_ids: Iterable[str] = (),
+    ) -> Dict[str, Any]:
+        return {
+            "object_id": make_id("requirement_ledger"),
+            "object_type": RuntimeObjectType.REQUIREMENT_LEDGER.value,
+            "status": "active",
+            "plan_revision_id": plan_revision_id,
+            "previous_ledger_id": None if previous_ledger is None else previous_ledger["object_id"],
+            "source_directive_ids": [directive["object_id"]],
+            "entries": [
+                self._requirement_entry(
+                    directive=directive,
+                    task=task,
+                    previous_requirement_ids=previous_requirement_ids,
+                )
+            ],
+            "superseded_by_ref": None,
+            "created_at": utc_now(),
+        }
+
+    def _runtime_object_delta(self, before: Dict[str, Any], after: Dict[str, Any]) -> ChangeDelta:
+        return ChangeDelta(object_type=after["object_type"], object_id=after["object_id"], before=before, after=after)
+
     def compile_plan(self, command: CommandEnvelope) -> CommandResult:
         cached = self._cached(command)
         if cached:
@@ -26,22 +101,43 @@ class PlanningHandler(CommandSupport):
         if directive is None:
             raise ValueError(f"directive not found: {command.payload['directive_id']}")
 
+        current_plan_revision_id = command.payload.get("current_plan_revision_id") or directive.get("current_plan_revision_id")
+        current_plan = None if current_plan_revision_id is None else self.store.get_runtime_object(current_plan_revision_id)
         plan_revision_id = make_id("plan_revision")
         phase_id = make_id("phase")
         task_id = make_id("task")
+        task = {
+            "object_id": task_id,
+            "object_type": RuntimeObjectType.TASK.value,
+            "status": "draft",
+            "plan_revision_id": plan_revision_id,
+            "phase_id": phase_id,
+            "objective": directive["content"],
+            "scope": ["src/hive_control_plane", "tests", "docs", "README.md"],
+            "constraints": ["single-writer", "single-adapter", "poll-first"],
+            "done_criteria": ["compile-dispatch-handoff-acceptance closed"],
+            "validation_method": ["conformance tests"],
+            "acceptance_policy_ref": "default",
+            "allowed_paths": ["src/hive_control_plane", "tests", "docs", "README.md"],
+            "forbidden_paths": [],
+        }
+        previous_ledger = None
+        previous_requirement_ids: List[str] = []
+        supersession_map: Dict[str, str] = {}
         plan = {
             "object_id": plan_revision_id,
             "object_type": RuntimeObjectType.PLAN_REVISION.value,
             "status": "active",
             "created_at": utc_now(),
-            "previous_revision_id": command.payload.get("current_plan_revision_id"),
+            "previous_revision_id": current_plan_revision_id,
             "directive_ids": [directive["object_id"]],
             "active_phase_ids": [phase_id],
-            "supersession_map": {},
+            "supersession_map": supersession_map,
             "product_spec_ref": None,
             "execution_package_ref": None,
             "task_graph_ref": None,
             "active_dossier_ref": None,
+            "requirement_ledger_id": None,
         }
         phase = {
             "object_id": phase_id,
@@ -51,19 +147,107 @@ class PlanningHandler(CommandSupport):
             "plan_revision_id": plan_revision_id,
             "task_ids": [task_id],
         }
-        task = {
-            "object_id": task_id,
-            "object_type": RuntimeObjectType.TASK.value,
-            "status": "draft",
-            "plan_revision_id": plan_revision_id,
-            "phase_id": phase_id,
-            "objective": directive["content"],
-            "scope": ["control-plane", "storage", "commands", "tests"],
-            "constraints": ["single-writer", "single-adapter", "poll-first"],
-            "done_criteria": ["compile-dispatch-handoff-acceptance closed"],
-            "validation_method": ["conformance tests"],
-            "acceptance_policy_ref": "default",
-        }
+        if current_plan is not None and current_plan.get("requirement_ledger_id"):
+            previous_ledger = self.store.get_runtime_object(current_plan["requirement_ledger_id"])
+            if previous_ledger is not None:
+                previous_requirement_ids = [
+                    entry["requirement_id"]
+                    for entry in previous_ledger.get("entries", [])
+                    if entry.get("status") not in {"accepted", "cancelled", "archived", "superseded"}
+                ]
+        requirement_ledger = self._requirement_ledger(
+            plan_revision_id=plan_revision_id,
+            directive=directive,
+            task=task,
+            previous_ledger=previous_ledger,
+            previous_requirement_ids=previous_requirement_ids,
+        )
+        plan["requirement_ledger_id"] = requirement_ledger["object_id"]
+
+        object_deltas = [
+            ChangeDelta(object_type=plan["object_type"], object_id=plan_revision_id, before=None, after=plan),
+            ChangeDelta(object_type=phase["object_type"], object_id=phase_id, before=None, after=phase),
+            ChangeDelta(object_type=task["object_type"], object_id=task_id, before=None, after=task),
+            ChangeDelta(object_type=requirement_ledger["object_type"], object_id=requirement_ledger["object_id"], before=None, after=requirement_ledger),
+        ]
+        lock_deltas = []
+        outbox_events = [
+            OutboxEvent(make_id("event"), EventType.PLAN_COMPILED.value, {"object_type": plan["object_type"], "object_id": plan_revision_id}, command.idempotency_key, {"plan_revision_id": plan_revision_id}),
+            OutboxEvent(make_id("event"), EventType.TASK_CREATED.value, {"object_type": task["object_type"], "object_id": task_id}, command.idempotency_key, {"task_id": task_id}),
+        ]
+
+        if current_plan is not None:
+            previous_plan = dict(current_plan)
+            current_plan["status"] = "superseded"
+            current_plan["active_phase_ids"] = []
+            current_plan["superseded_by_ref"] = plan_revision_id
+            object_deltas.append(self._runtime_object_delta(previous_plan, current_plan))
+
+            previous_tasks = self._plan_tasks(current_plan_revision_id)
+            for old_task in previous_tasks:
+                if old_task["status"] in self.TERMINAL_TASK_STATUSES:
+                    continue
+                before_task = dict(old_task)
+                old_task["status"] = "superseded"
+                old_task["superseded_by_task_id"] = task_id
+                supersession_map[old_task["object_id"]] = task_id
+                object_deltas.append(self._runtime_object_delta(before_task, old_task))
+                for run in self.store.list_runtime_objects(RuntimeObjectType.AGENT_RUN.value):
+                    if run.get("task_id") != old_task["object_id"] or run["status"] not in {"created", "starting", "running"}:
+                        continue
+                    before_run = dict(run)
+                    run["status"] = "recovery_pending"
+                    run["live_certainty"] = "unknown"
+                    object_deltas.append(self._runtime_object_delta(before_run, run))
+                for dispatch in self.store.list_runtime_objects(RuntimeObjectType.DISPATCH_INTENT.value):
+                    if dispatch.get("task_id") != old_task["object_id"] or dispatch["status"] not in {"prepared", "launch_requested", "acknowledged"}:
+                        continue
+                    before_dispatch = dict(dispatch)
+                    dispatch["status"] = "recovery_pending"
+                    object_deltas.append(self._runtime_object_delta(before_dispatch, dispatch))
+                for lock in self.store.list_runtime_objects(RuntimeObjectType.LOCK.value):
+                    if lock.get("owner_task_id") != old_task["object_id"] or lock["status"] not in {"reserved", "active"}:
+                        continue
+                    before_lock = dict(lock)
+                    lock["status"] = "recovery_hold"
+                    lock_deltas.append(LockDelta(lock_id=lock["object_id"], before=before_lock, after=lock))
+
+            for old_phase in self._plan_phases(current_plan_revision_id):
+                if old_phase["status"] == "superseded":
+                    continue
+                before_phase = dict(old_phase)
+                old_phase["status"] = "superseded"
+                object_deltas.append(self._runtime_object_delta(before_phase, old_phase))
+
+            if previous_ledger is not None:
+                before_ledger = dict(previous_ledger)
+                updated_entries = []
+                next_requirement_id = requirement_ledger["entries"][0]["requirement_id"]
+                for entry in previous_ledger.get("entries", []):
+                    next_entry = dict(entry)
+                    if next_entry.get("status") not in {"accepted", "cancelled", "archived", "superseded"}:
+                        next_entry["status"] = "superseded"
+                        next_entry["superseded_by_requirement_id"] = next_requirement_id
+                    updated_entries.append(next_entry)
+                previous_ledger["entries"] = updated_entries
+                previous_ledger["status"] = "superseded"
+                previous_ledger["superseded_by_ref"] = requirement_ledger["object_id"]
+                object_deltas.append(self._runtime_object_delta(before_ledger, previous_ledger))
+
+            outbox_events.append(
+                OutboxEvent(
+                    make_id("event"),
+                    EventType.PLAN_REVISED.value,
+                    {"object_type": plan["object_type"], "object_id": plan_revision_id},
+                    command.idempotency_key,
+                    {
+                        "plan_revision_id": plan_revision_id,
+                        "previous_revision_id": current_plan_revision_id,
+                        "superseded_task_ids": list(supersession_map.keys()),
+                    },
+                )
+            )
+
         changeset = ChangeSet(
             changeset_id=make_id("changeset"),
             command_name=command.command_name,
@@ -72,15 +256,9 @@ class PlanningHandler(CommandSupport):
             issued_at=command.issued_at,
             actor_ref=command.issuer_ref,
             correlation_id=command.correlation_id,
-            object_deltas=[
-                ChangeDelta(object_type=plan["object_type"], object_id=plan_revision_id, before=None, after=plan),
-                ChangeDelta(object_type=phase["object_type"], object_id=phase_id, before=None, after=phase),
-                ChangeDelta(object_type=task["object_type"], object_id=task_id, before=None, after=task),
-            ],
-            outbox_events=[
-                OutboxEvent(make_id("event"), EventType.PLAN_COMPILED.value, {"object_type": plan["object_type"], "object_id": plan_revision_id}, command.idempotency_key, {"plan_revision_id": plan_revision_id}),
-                OutboxEvent(make_id("event"), EventType.TASK_CREATED.value, {"object_type": task["object_type"], "object_id": task_id}, command.idempotency_key, {"task_id": task_id}),
-            ],
+            object_deltas=object_deltas,
+            lock_deltas=lock_deltas,
+            outbox_events=outbox_events,
         )
         self.store.apply_changeset(changeset)
         return self._finalize(
@@ -89,7 +267,12 @@ class PlanningHandler(CommandSupport):
                 command_name=command.command_name,
                 command_id=command.command_id,
                 status="committed",
-                data={"plan_revision_id": plan_revision_id, "phase_id": phase_id, "task_id": task_id},
+                data={
+                    "plan_revision_id": plan_revision_id,
+                    "phase_id": phase_id,
+                    "task_id": task_id,
+                    "requirement_ledger_id": requirement_ledger["object_id"],
+                },
             ),
         )
 
@@ -106,6 +289,26 @@ class PlanningHandler(CommandSupport):
         blocked_reason = command.payload.get("blocked_reason")
         task["status"] = "blocked" if blocked_reason else "ready"
         object_deltas = [ChangeDelta(object_type=task["object_type"], object_id=task["object_id"], before=before, after=task)]
+        plan_revision = self.store.get_runtime_object(task["plan_revision_id"])
+        if plan_revision is not None and plan_revision.get("requirement_ledger_id"):
+            requirement_ledger = self.store.get_runtime_object(plan_revision["requirement_ledger_id"])
+            if requirement_ledger is not None:
+                before_ledger = dict(requirement_ledger)
+                updated_entries = []
+                for entry in requirement_ledger.get("entries", []):
+                    next_entry = dict(entry)
+                    if task["object_id"] in next_entry.get("planned_task_ids", []):
+                        next_entry["status"] = "blocked" if blocked_reason else "planned"
+                    updated_entries.append(next_entry)
+                requirement_ledger["entries"] = updated_entries
+                object_deltas.append(
+                    ChangeDelta(
+                        object_type=requirement_ledger["object_type"],
+                        object_id=requirement_ledger["object_id"],
+                        before=before_ledger,
+                        after=requirement_ledger,
+                    )
+                )
         outbox_type = EventType.TASK_BLOCKED if blocked_reason else EventType.TASK_QUALIFIED
         if blocked_reason:
             issue_id = make_id("issue")
@@ -234,6 +437,7 @@ class PlanningHandler(CommandSupport):
         task = self.store.get_runtime_object(command.payload["task_id"])
         if task is None:
             raise ValueError(f"task not found: {command.payload['task_id']}")
+        plan_revision = self.store.get_runtime_object(task["plan_revision_id"])
         product_spec_ref = command.payload.get("product_spec_ref")
         return {
             "run_contract_id": f"rc_{make_id('artifact')}",
@@ -243,10 +447,11 @@ class PlanningHandler(CommandSupport):
                 "directive_refs": command.payload.get("directive_refs", []),
                 "task_refs": [task["object_id"]],
                 "spec_refs": [product_spec_ref] if product_spec_ref else [],
+                "requirement_ledger_ref": None if plan_revision is None else plan_revision.get("requirement_ledger_id"),
             },
             "evidence_to_read": command.payload.get("evidence_to_read", []),
             "file_path_scope": {
-                "allowed_paths": task.get("scope", []),
+                "allowed_paths": task.get("allowed_paths", task.get("scope", [])),
                 "forbidden_paths": command.payload.get("forbidden_paths", []),
             },
             "constraints": task.get("constraints", []),
@@ -284,22 +489,37 @@ class PlanningHandler(CommandSupport):
 
     def _default_session_scaffold(self, command: CommandEnvelope) -> Dict[str, Any]:
         task = self.store.get_runtime_object(command.payload["task_id"])
+        plan_revision = None if task is None else self.store.get_runtime_object(task["plan_revision_id"])
+        requirement_ledger = None
+        if plan_revision is not None and plan_revision.get("requirement_ledger_id"):
+            requirement_ledger = self.store.get_runtime_object(plan_revision["requirement_ledger_id"])
         latest_checkpoint = self.store.get_latest_checkpoint()
         task_handoffs = [item for item in self.store.list_runtime_objects(RuntimeObjectType.HANDOFF.value) if item.get("task_id") == command.payload["task_id"]]
+        task_acceptances = [item for item in self.store.list_runtime_objects(RuntimeObjectType.ACCEPTANCE.value) if item.get("task_id") == command.payload["task_id"]]
+        coverage_entries = []
+        if requirement_ledger is not None:
+            for entry in requirement_ledger.get("entries", []):
+                if command.payload["task_id"] in entry.get("planned_task_ids", []) or command.payload["task_id"] in entry.get("covered_by_task_ids", []):
+                    coverage_entries.append(entry)
+        latest_handoff_id = task_handoffs[-1]["object_id"] if task_handoffs else None
+        latest_acceptance_id = task_acceptances[-1]["object_id"] if task_acceptances else None
         return {
             "requirement_feature_coverage_view": {
-                "task_id": command.payload["task_id"],
-                "task_status": task["status"] if task else "unknown",
-                "done_criteria": task.get("done_criteria", []) if task else [],
+                "requirement_ledger_id": None if requirement_ledger is None else requirement_ledger["object_id"],
+                "entries": coverage_entries,
             },
             "recent_progress_digest": {
                 "latest_checkpoint_id": latest_checkpoint["checkpoint_id"] if latest_checkpoint else None,
                 "recent_handoff_ids": [item["object_id"] for item in task_handoffs[-3:]],
+                "recent_acceptance_ids": [item["object_id"] for item in task_acceptances[-3:]],
+                "recommended_next_step": "先读取 ledger、最近 handoff 与 acceptance，再做 smoke-check。",
             },
             "workspace_bootstrap_entry": {
                 "workspace_root": str(self.context.paths.workspace_root),
                 "repo_root": str(self.context.paths.workspace_root.parent.parent),
                 "log_root": str(self.context.paths.log_root),
+                "allowed_paths": task.get("allowed_paths", []) if task else [],
+                "writable_boundary": "task_allowed_paths",
             },
             "baseline_smoke_check_contract": {
                 "checks": ["workspace accessible", "repo readable", "command entry present"],
@@ -308,8 +528,18 @@ class PlanningHandler(CommandSupport):
                 "refs": [
                     {"kind": "task", "ref": command.payload["task_id"]},
                     {"kind": "plan_revision", "ref": command.payload.get("plan_revision_id")},
+                    {"kind": "requirement_ledger", "ref": None if requirement_ledger is None else requirement_ledger["object_id"]},
                     {"kind": "checkpoint", "ref": latest_checkpoint["checkpoint_id"] if latest_checkpoint else None},
+                    {"kind": "handoff", "ref": latest_handoff_id},
+                    {"kind": "acceptance", "ref": latest_acceptance_id},
                 ]
+            },
+            "source_refs": {
+                "checkpoint_id": latest_checkpoint["checkpoint_id"] if latest_checkpoint else None,
+                "plan_revision_id": None if plan_revision is None else plan_revision["object_id"],
+                "requirement_ledger_id": None if requirement_ledger is None else requirement_ledger["object_id"],
+                "latest_handoff_id": latest_handoff_id,
+                "latest_acceptance_id": latest_acceptance_id,
             },
         }
 

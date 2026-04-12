@@ -10,6 +10,12 @@ from hive_control_plane.packages.schema_validation.commands import CommandEnvelo
 
 
 class AcceptanceHandler(CommandSupport):
+    def _requirement_ledger_for_task(self, task: Dict[str, object]) -> Dict[str, object] | None:
+        plan_revision = self.store.get_runtime_object(task["plan_revision_id"])  # type: ignore[index]
+        if plan_revision is None or not plan_revision.get("requirement_ledger_id"):
+            return None
+        return self.store.get_runtime_object(plan_revision["requirement_ledger_id"])
+
     def submit_handoff(self, command: CommandEnvelope) -> CommandResult:
         cached = self._cached(command)
         if cached:
@@ -95,6 +101,7 @@ class AcceptanceHandler(CommandSupport):
         before_task = dict(task)
         lock = next(item for item in self.store.list_runtime_objects(RuntimeObjectType.LOCK.value) if item.get("owner_task_id") == task["object_id"])
         before_lock = dict(lock)
+        requirement_ledger = self._requirement_ledger_for_task(task)
         object_deltas: List[ChangeDelta] = [
             ChangeDelta(acceptance["object_type"], acceptance_id, None, acceptance),
         ]
@@ -132,6 +139,42 @@ class AcceptanceHandler(CommandSupport):
                 "acceptance_policy_ref": task.get("acceptance_policy_ref", "default"),
             }
             object_deltas.append(ChangeDelta(followup_task["object_type"], followup_task_id, None, followup_task))
+        if requirement_ledger is not None:
+            before_ledger = dict(requirement_ledger)
+            updated_entries = []
+            for entry in requirement_ledger.get("entries", []):
+                next_entry = dict(entry)
+                if task["object_id"] in next_entry.get("planned_task_ids", []):
+                    coverage_evidence = dict(next_entry.get("coverage_evidence", {}))
+                    coverage_evidence["artifacts"] = sorted(set(list(coverage_evidence.get("artifacts", [])) + list(handoff.get("artifact_refs", []))))
+                    coverage_evidence["validations"] = sorted(
+                        set(list(coverage_evidence.get("validations", [])) + [item.get("name", item.get("status", "validation")) for item in handoff.get("validation_results", [])])
+                    )
+                    coverage_evidence["acceptances"] = sorted(set(list(coverage_evidence.get("acceptances", [])) + [acceptance_id]))
+                    coverage_evidence["handoffs"] = sorted(set(list(coverage_evidence.get("handoffs", [])) + [handoff["object_id"]]))
+                    next_entry["coverage_evidence"] = coverage_evidence
+                    next_entry["covered_by_task_ids"] = sorted(set(list(next_entry.get("covered_by_task_ids", [])) + [task["object_id"]]))
+                    if decision == "accepted":
+                        next_entry["status"] = "accepted"
+                        next_entry["accepted_by_acceptance_ids"] = sorted(set(list(next_entry.get("accepted_by_acceptance_ids", [])) + [acceptance_id]))
+                    elif decision == "rejected":
+                        next_entry["status"] = "blocked"
+                    elif decision == "partial_accepted":
+                        next_entry["status"] = "validated"
+                    else:
+                        next_entry["status"] = "covered"
+                    if decision in {"needs_followup", "partial_accepted"}:
+                        next_entry["planned_task_ids"] = sorted(set(list(next_entry.get("planned_task_ids", [])) + [followup_task_id]))
+                updated_entries.append(next_entry)
+            requirement_ledger["entries"] = updated_entries
+            object_deltas.append(
+                ChangeDelta(
+                    requirement_ledger["object_type"],
+                    requirement_ledger["object_id"],
+                    before_ledger,
+                    requirement_ledger,
+                )
+            )
         object_deltas.append(ChangeDelta(task["object_type"], task["object_id"], before_task, task))
         outbox_events = [OutboxEvent(make_id("event"), event_type, {"object_type": acceptance["object_type"], "object_id": acceptance_id}, command.idempotency_key, {"acceptance_id": acceptance_id})]
         if lock["status"] == "released":

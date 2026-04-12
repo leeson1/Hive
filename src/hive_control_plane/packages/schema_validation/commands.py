@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable
 
 from hive_control_plane.packages.ids_and_enums.ids import make_id, utc_now
-from hive_control_plane.packages.ids_and_enums.registry import CANONICAL_COMMANDS, is_valid_idempotency_key
+from hive_control_plane.packages.ids_and_enums.registry import CANONICAL_COMMANDS, canonical_command_name, is_valid_idempotency_key
 
 
 JsonDict = Dict[str, Any]
@@ -58,7 +58,7 @@ COMMAND_REQUIRED_FIELDS = {
 
 
 def ensure_known_command(command_name: str) -> None:
-    if command_name not in CANONICAL_COMMANDS:
+    if canonical_command_name(command_name) not in CANONICAL_COMMANDS:
         raise ValueError(f"unknown command: {command_name}")
 
 
@@ -68,7 +68,7 @@ def validate_idempotency_key(idempotency_key: str) -> None:
 
 
 def validate_payload(command_name: str, payload: JsonDict) -> None:
-    required = COMMAND_REQUIRED_FIELDS.get(command_name, ())
+    required = COMMAND_REQUIRED_FIELDS.get(canonical_command_name(command_name), ())
     missing = [field for field in required if field not in payload]
     if missing:
         raise ValueError(f"command {command_name} missing fields: {', '.join(missing)}")
@@ -80,6 +80,11 @@ def validate_command(command: CommandEnvelope) -> None:
     validate_payload(command.command_name, command.payload)
 
 
+def normalize_command(command: CommandEnvelope) -> CommandEnvelope:
+    command.command_name = canonical_command_name(command.command_name)
+    return command
+
+
 def make_command(
     command_name: str,
     payload: JsonDict,
@@ -89,7 +94,7 @@ def make_command(
     correlation_id: str = "corr_default",
 ) -> CommandEnvelope:
     command = CommandEnvelope(
-        command_name=command_name,
+        command_name=canonical_command_name(command_name),
         command_id=make_id("command"),
         idempotency_key=idempotency_key,
         issued_at=utc_now(),

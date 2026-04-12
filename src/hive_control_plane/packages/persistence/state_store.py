@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from hive_control_plane.packages.changesets.models import ChangeSet
-from hive_control_plane.packages.ids_and_enums.ids import utc_now
+from hive_control_plane.packages.ids_and_enums.ids import iso_hour_bucket, utc_now
 from hive_control_plane.packages.schema_validation.commands import CommandResult
 
 
@@ -32,6 +32,16 @@ class StateStore:
 
     def raw_input_hash(self, source: str, content: str) -> str:
         return hashlib.sha256(f"{source}:{content}".encode("utf-8")).hexdigest()
+
+    def raw_input_dedupe_key(self, source: str, content: str, received_at: str) -> Dict[str, str]:
+        content_hash = self.raw_input_hash(source, content)
+        time_bucket = iso_hour_bucket(received_at)
+        dedupe_key = hashlib.sha256(f"{source}:{content_hash}:{time_bucket}".encode("utf-8")).hexdigest()
+        return {
+            "content_hash": content_hash,
+            "time_bucket": time_bucket,
+            "dedupe_key": dedupe_key,
+        }
 
     def fetch_idempotent_result(self, key: str) -> Optional[CommandResult]:
         row = self.conn.execute(
@@ -233,8 +243,8 @@ class StateStore:
     def insert_raw_input(self, raw_input: Dict[str, Any]) -> None:
         self.conn.execute(
             """
-            INSERT INTO raw_inputs(raw_input_id, source, content, conversation_ref, received_at, content_hash)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO raw_inputs(raw_input_id, source, content, conversation_ref, received_at, content_hash, time_bucket, dedupe_key)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 raw_input["raw_input_id"],
@@ -243,12 +253,18 @@ class StateStore:
                 raw_input.get("conversation_ref"),
                 raw_input["received_at"],
                 raw_input["content_hash"],
+                raw_input["time_bucket"],
+                raw_input["dedupe_key"],
             ),
         )
         self.conn.commit()
 
     def get_raw_input(self, raw_input_id: str) -> Optional[Dict[str, Any]]:
         row = self.conn.execute("SELECT * FROM raw_inputs WHERE raw_input_id = ?", (raw_input_id,)).fetchone()
+        return dict(row) if row else None
+
+    def get_raw_input_by_dedupe_key(self, dedupe_key: str) -> Optional[Dict[str, Any]]:
+        row = self.conn.execute("SELECT * FROM raw_inputs WHERE dedupe_key = ?", (dedupe_key,)).fetchone()
         return dict(row) if row else None
 
     def _put_compilation_batch(self, batch: Dict[str, Any]) -> None:

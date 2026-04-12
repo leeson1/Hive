@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 from hive_control_plane.packages.adapters.base.adapter import CapabilityProfile
 from hive_control_plane.packages.adapters.fake.adapter import FakeCodexAdapter
 from hive_control_plane.packages.ids_and_enums.enums import RuntimeObjectType
+from hive_control_plane.packages.ids_and_enums.ids import make_id, utc_now
 from hive_control_plane.packages.schema_validation.commands import make_command
 
 from tests.support import build_fake_control_plane
@@ -254,6 +255,7 @@ class HivePhase1FlowTests(unittest.TestCase):
         task = self.control_plane.store.get_runtime_object(task_id)
         plan_revision = self.control_plane.store.get_runtime_object(plan_revision_id)
         dispatch_intent = self.control_plane.store.get_runtime_object(dispatch.data["dispatch_intent_id"])
+        requirement_ledger = self.control_plane.store.get_runtime_object(plan.data["requirement_ledger_id"])
         self.assertEqual("committed", acceptance.status)
         self.assertEqual("committed", checkpoint.status)
         self.assertEqual("accepted", task["status"])
@@ -261,6 +263,201 @@ class HivePhase1FlowTests(unittest.TestCase):
         self.assertEqual(task_graph.data["artifact_id"], plan_revision["task_graph_ref"])
         self.assertEqual(run_contract.data["artifact_id"], dispatch_intent["run_contract_ref"])
         self.assertEqual(session_scaffold.data["artifact_id"], dispatch_intent["session_scaffold_ref"])
+        self.assertEqual("accepted", requirement_ledger["entries"][0]["status"])
+        self.assertEqual([acceptance.data["acceptance_id"]], requirement_ledger["entries"][0]["accepted_by_acceptance_ids"])
+
+    def test_submit_user_input_dedupes_by_time_bucket(self) -> None:
+        first = self.control_plane.submit_user_input(
+            make_command(
+                "submit_user_input",
+                {
+                    "source": "user",
+                    "content": "same content",
+                    "received_at": "2026-04-12T10:05:00+00:00",
+                },
+                idempotency_key="input:dedupe:1",
+            )
+        )
+        same_bucket = self.control_plane.submit_user_input(
+            make_command(
+                "submit_user_input",
+                {
+                    "source": "user",
+                    "content": "same content",
+                    "received_at": "2026-04-12T10:30:00+00:00",
+                },
+                idempotency_key="input:dedupe:2",
+            )
+        )
+        next_bucket = self.control_plane.submit_user_input(
+            make_command(
+                "submit_user_input",
+                {
+                    "source": "user",
+                    "content": "same content",
+                    "received_at": "2026-04-12T11:00:00+00:00",
+                },
+                idempotency_key="input:dedupe:3",
+            )
+        )
+        self.assertEqual(first.data["raw_input_id"], same_bucket.data["raw_input_id"])
+        self.assertNotEqual(first.data["raw_input_id"], next_bucket.data["raw_input_id"])
+        self.assertTrue(same_bucket.data["reused"])
+
+    def test_compile_directive_captures_impact_analysis_and_replan_supersession(self) -> None:
+        submit_1 = self.control_plane.submit_user_input(make_command("submit_user_input", {"source": "user", "content": "initial plan"}, idempotency_key="input:replan:1"))
+        directive_1 = self.control_plane.compile_directive(make_command("compile_directive", {"raw_input_ref": submit_1.data["raw_input_id"]}, idempotency_key="directive:replan:1"))
+        plan_1 = self.control_plane.compile_plan(make_command("compile_plan", {"directive_id": directive_1.data["directive_id"]}, idempotency_key="plan:replan:1"))
+        self.control_plane.qualify_task(make_command("qualify_task", {"task_id": plan_1.data["task_id"], "plan_revision_id": plan_1.data["plan_revision_id"], "phase_id": plan_1.data["phase_id"]}, idempotency_key="qualify:replan:1"))
+
+        submit_2 = self.control_plane.submit_user_input(make_command("submit_user_input", {"source": "user", "content": "interrupt and replan"}, idempotency_key="input:replan:2"))
+        directive_2 = self.control_plane.compile_directive(make_command("compile_directive", {"raw_input_ref": submit_2.data["raw_input_id"]}, idempotency_key="directive:replan:2"))
+        directive_object = self.control_plane.store.get_runtime_object(directive_2.data["directive_id"])
+        self.assertEqual("replan", directive_object["decision"])
+        self.assertEqual(plan_1.data["plan_revision_id"], directive_object["current_plan_revision_id"])
+        self.assertIn(plan_1.data["task_id"], directive_object["affected_task_ids"])
+
+        plan_2 = self.control_plane.compile_plan(make_command("compile_plan", {"directive_id": directive_2.data["directive_id"], "current_plan_revision_id": plan_1.data["plan_revision_id"]}, idempotency_key="plan:replan:2"))
+        old_plan = self.control_plane.store.get_runtime_object(plan_1.data["plan_revision_id"])
+        old_task = self.control_plane.store.get_runtime_object(plan_1.data["task_id"])
+        old_ledger = self.control_plane.store.get_runtime_object(plan_1.data["requirement_ledger_id"])
+        new_plan = self.control_plane.store.get_runtime_object(plan_2.data["plan_revision_id"])
+        new_ledger = self.control_plane.store.get_runtime_object(plan_2.data["requirement_ledger_id"])
+
+        self.assertEqual("superseded", old_plan["status"])
+        self.assertEqual("superseded", old_task["status"])
+        self.assertEqual(plan_2.data["task_id"], old_task["superseded_by_task_id"])
+        self.assertEqual("superseded", old_ledger["status"])
+        self.assertEqual(new_ledger["object_id"], old_ledger["superseded_by_ref"])
+        self.assertEqual(plan_2.data["task_id"], new_plan["supersession_map"][plan_1.data["task_id"]])
+
+    def test_prepare_dispatch_detects_path_lock_conflict(self) -> None:
+        plan, task_id, plan_revision_id, batch, run_contract, session_scaffold = self._bootstrap_ready_task()
+        first_dispatch = self.control_plane.prepare_dispatch(
+            make_command(
+                "prepare_dispatch",
+                {
+                    "task_id": task_id,
+                    "executor_profile_ref": "fake_codex",
+                    "lock_request_set": ["src/hive_control_plane"],
+                    "run_contract_ref": run_contract.data["artifact_id"],
+                    "session_scaffold_ref": session_scaffold.data["artifact_id"],
+                },
+                idempotency_key="dispatch:lock:1",
+            )
+        )
+        self.assertEqual("committed", first_dispatch.status)
+
+        second_task_id = make_id("task")
+        self.control_plane.store.put_runtime_object(
+            {
+                "object_id": second_task_id,
+                "object_type": RuntimeObjectType.TASK.value,
+                "status": "ready",
+                "plan_revision_id": plan_revision_id,
+                "phase_id": plan.data["phase_id"],
+                "objective": "parallel change",
+                "scope": ["src/hive_control_plane"],
+                "constraints": ["single-writer"],
+                "done_criteria": ["done"],
+                "validation_method": ["tests"],
+                "acceptance_policy_ref": "default",
+                "allowed_paths": ["src/hive_control_plane"],
+                "forbidden_paths": [],
+                "created_at": utc_now(),
+            }
+        )
+        second_batch = self.control_plane.prepare_compilation_batch(make_command("prepare_compilation_batch", {"trigger_ref": second_task_id}, idempotency_key="batch:lock:2"))
+        second_run_contract = self.control_plane.compile_run_contract(make_command("compile_run_contract", {"compilation_batch_id": second_batch.data["compilation_batch_id"], "task_id": second_task_id}, idempotency_key="run_contract:lock:2"))
+        second_scaffold = self.control_plane.compile_session_scaffold(make_command("compile_session_scaffold", {"compilation_batch_id": second_batch.data["compilation_batch_id"], "task_id": second_task_id}, idempotency_key="session_scaffold:lock:2"))
+        conflict = self.control_plane.prepare_dispatch(
+            make_command(
+                "prepare_dispatch",
+                {
+                    "task_id": second_task_id,
+                    "executor_profile_ref": "fake_codex",
+                    "lock_request_set": ["src/hive_control_plane/packages"],
+                    "run_contract_ref": second_run_contract.data["artifact_id"],
+                    "session_scaffold_ref": second_scaffold.data["artifact_id"],
+                },
+                idempotency_key="dispatch:lock:2",
+            )
+        )
+        self.assertEqual("blocked", conflict.status)
+        issue = self.control_plane.store.get_runtime_object(conflict.data["issue_id"])
+        self.assertEqual("lock_conflict", issue["reason"])
+        self.assertIn(first_dispatch.data["lock_id"], issue["conflicting_lock_ids"])
+
+    def test_alias_commands_update_heartbeat_state(self) -> None:
+        plan, task_id, _, _, run_contract, session_scaffold = self._bootstrap_ready_task()
+        dispatch = self.control_plane.prepare_dispatch(
+            make_command(
+                "prepare_dispatch",
+                {
+                    "task_id": task_id,
+                    "executor_profile_ref": "fake_codex",
+                    "run_contract_ref": run_contract.data["artifact_id"],
+                    "session_scaffold_ref": session_scaffold.data["artifact_id"],
+                },
+                idempotency_key="dispatch:alias:1",
+            )
+        )
+        run_id = dispatch.data["run_id"]
+        self.control_plane.confirm_run_started(
+            make_command(
+                "confirm_run_started",
+                {"run_id": run_id, "adapter_run_ref": f"fake://{run_id}", "started_at": "2026-04-12T10:00:00+00:00"},
+                idempotency_key="confirm_start:alias:1",
+            )
+        )
+        self.control_plane.report_heartbeat(
+            make_command(
+                "report_heartbeat",
+                {
+                    "run_id": run_id,
+                    "observed_at": "2026-04-12T10:05:00+00:00",
+                    "heartbeat_state": "live_confirmed",
+                    "live_certainty": "confirmed_live",
+                },
+                idempotency_key="heartbeat:alias:1",
+            )
+        )
+        run = self.control_plane.store.get_runtime_object(run_id)
+        self.assertEqual("2026-04-12T10:05:00+00:00", run["last_heartbeat_at"])
+        self.assertGreater(run["lease_expires_at"], run["last_heartbeat_at"])
+
+    def test_reconcile_once_processes_directive_backlog_before_checkpoint(self) -> None:
+        submit = self.control_plane.submit_user_input(make_command("submit_user_input", {"source": "user", "content": "auto plan via reconcile"}, idempotency_key="input:auto_reconcile:1"))
+        directive = self.control_plane.compile_directive(make_command("compile_directive", {"raw_input_ref": submit.data["raw_input_id"]}, idempotency_key="directive:auto_reconcile:1"))
+        reconcile = self.control_plane.reconcile_once(make_command("reconcile_once", {}, idempotency_key="reconcile:auto_reconcile:1"))
+        self.assertEqual(1, reconcile.data["processed_directives"])
+        plans = [item for item in self.control_plane.store.list_runtime_objects(RuntimeObjectType.PLAN_REVISION.value) if directive.data["directive_id"] in item.get("directive_ids", [])]
+        self.assertEqual(1, len(plans))
+        tasks = [item for item in self.control_plane.store.list_runtime_objects(RuntimeObjectType.TASK.value) if item.get("plan_revision_id") == plans[0]["object_id"]]
+        self.assertEqual("ready", tasks[0]["status"])
+        self.assertIn(tasks[0]["object_id"], reconcile.data["ready_task_ids"])
+
+    def test_context_reset_and_scaffold_include_requirement_ledger_refs(self) -> None:
+        plan, task_id, plan_revision_id, batch, _, _ = self._bootstrap_ready_task()
+        session_scaffold = self.control_plane.compile_session_scaffold(
+            make_command(
+                "compile_session_scaffold",
+                {
+                    "compilation_batch_id": batch.data["compilation_batch_id"],
+                    "task_id": task_id,
+                    "plan_revision_id": plan_revision_id,
+                },
+                idempotency_key="session_scaffold:reset:1",
+            )
+        )
+        scaffold_payload = self.control_plane.artifact_store.read_payload("session_scaffold", session_scaffold.data["artifact_id"])
+        self.assertEqual(plan.data["requirement_ledger_id"], scaffold_payload["source_refs"]["requirement_ledger_id"])
+        self.assertEqual(plan.data["requirement_ledger_id"], scaffold_payload["read_first_manifest"]["refs"][2]["ref"])
+
+        reset = self.control_plane.request_context_reset(make_command("request_context_reset", {"reason": "checkpoint boundary"}, idempotency_key="reset:test:1"))
+        reset_record = self.control_plane.store.get_runtime_object(reset.data["context_reset_request_id"])
+        self.assertEqual(plan.data["requirement_ledger_id"], reset_record["requirement_ledger_id"])
+        self.assertIn(task_id, reset_record["open_task_ids"])
 
     def test_launch_ambiguity_recovery_unblocks_redispatch(self) -> None:
         submit = self.control_plane.submit_user_input(make_command("submit_user_input", {"source": "user", "content": "one"}, idempotency_key="input:dup:1"))

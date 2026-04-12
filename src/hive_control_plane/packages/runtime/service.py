@@ -12,12 +12,13 @@ from hive_control_plane.packages.schema_validation.commands import CommandEnvelo
 
 
 class RuntimeHandler(CommandSupport):
-    def __init__(self, context, *, runs: RunsHandler, recovery: RecoveryHandler, checkpointing, planning):  # type: ignore[no-untyped-def]
+    def __init__(self, context, *, runs: RunsHandler, recovery: RecoveryHandler, checkpointing, planning, acceptance):  # type: ignore[no-untyped-def]
         super().__init__(context)
         self.runs = runs
         self.recovery = recovery
         self.checkpointing = checkpointing
         self.planning = planning
+        self.acceptance = acceptance
 
     def _related_recovery_refs(self, run: Dict[str, str]) -> List[str]:
         related_refs = [run["object_id"], run["task_id"]]
@@ -32,6 +33,30 @@ class RuntimeHandler(CommandSupport):
             if item.get("owner_run_id") == run["object_id"]
         )
         return related_refs
+
+    def _directive_backlog(self) -> List[Dict[str, str]]:
+        planned_directive_ids = {
+            directive_id
+            for plan in self.store.list_runtime_objects(RuntimeObjectType.PLAN_REVISION.value)
+            for directive_id in plan.get("directive_ids", [])
+        }
+        directives = [
+            item
+            for item in self.store.list_runtime_objects(RuntimeObjectType.DIRECTIVE.value)
+            if item["status"] == "applied" and item["object_id"] not in planned_directive_ids
+        ]
+        return sorted(directives, key=lambda item: item.get("created_at", ""))
+
+    def _acceptance_backlog(self) -> List[Dict[str, str]]:
+        accepted_handoffs = {
+            item.get("handoff_id")
+            for item in self.store.list_runtime_objects(RuntimeObjectType.ACCEPTANCE.value)
+        }
+        return [
+            item
+            for item in self.store.list_runtime_objects(RuntimeObjectType.HANDOFF.value)
+            if item["object_id"] not in accepted_handoffs
+        ]
 
     def _reassignable_runs(self) -> List[Dict[str, str]]:
         candidates: List[Dict[str, str]] = []
@@ -48,6 +73,27 @@ class RuntimeHandler(CommandSupport):
                 continue
             candidates.append(run)
         return candidates
+
+    def _open_tasks(self) -> List[str]:
+        return [
+            item["object_id"]
+            for item in self.store.list_runtime_objects(RuntimeObjectType.TASK.value)
+            if item["status"] not in {"accepted", "cancelled", "archived", "superseded"}
+        ]
+
+    def _active_runs(self) -> List[str]:
+        return [
+            item["object_id"]
+            for item in self.store.list_runtime_objects(RuntimeObjectType.AGENT_RUN.value)
+            if item["status"] in {"created", "starting", "running", "recovery_pending"}
+        ]
+
+    def _latest_handoff_ids(self, limit: int = 3) -> List[str]:
+        handoffs = sorted(
+            self.store.list_runtime_objects(RuntimeObjectType.HANDOFF.value),
+            key=lambda item: item.get("submitted_at", ""),
+        )
+        return [item["object_id"] for item in handoffs[-limit:]]
 
     def rehydrate_and_reassign(self, command: CommandEnvelope) -> CommandResult:
         cached = self._cached(command)
@@ -247,6 +293,8 @@ class RuntimeHandler(CommandSupport):
 
         published_events = self.store.publish_pending_outbox()
         observed_runs: List[Dict[str, str]] = []
+        processed_directives = 0
+        processed_acceptance = 0
         acknowledged_runs = 0
         exited_runs = 0
         recovery_actions = 0
@@ -295,6 +343,46 @@ class RuntimeHandler(CommandSupport):
                 )
                 recovery_actions += 1
 
+        for handoff in self._acceptance_backlog():
+            self.acceptance.run_acceptance(
+                make_command(
+                    "run_acceptance",
+                    {"task_id": handoff["task_id"], "handoff_id": handoff["object_id"]},
+                    idempotency_key=f"auto_acceptance:{handoff['object_id']}:runtime",
+                    issuer_ref="orchestrator/runtime",
+                    correlation_id=command.correlation_id,
+                )
+            )
+            processed_acceptance += 1
+
+        for directive in self._directive_backlog():
+            result = self.planning.compile_plan(
+                make_command(
+                    "compile_plan",
+                    {
+                        "directive_id": directive["object_id"],
+                        "current_plan_revision_id": directive.get("current_plan_revision_id"),
+                    },
+                    idempotency_key=f"auto_plan:{directive['object_id']}:runtime",
+                    issuer_ref="orchestrator/runtime",
+                    correlation_id=command.correlation_id,
+                )
+            )
+            self.planning.qualify_task(
+                make_command(
+                    "qualify_task",
+                    {
+                        "task_id": result.data["task_id"],
+                        "plan_revision_id": result.data["plan_revision_id"],
+                        "phase_id": result.data["phase_id"],
+                    },
+                    idempotency_key=f"auto_qualify:{result.data['task_id']}:runtime",
+                    issuer_ref="orchestrator/runtime",
+                    correlation_id=command.correlation_id,
+                )
+            )
+            processed_directives += 1
+
         for run in self._reassignable_runs():
             result = self.rehydrate_and_reassign(
                 make_command(
@@ -325,11 +413,18 @@ class RuntimeHandler(CommandSupport):
                 status="committed",
                 data={
                     "published_events": published_events,
+                    "processed_directives": processed_directives,
+                    "processed_acceptance": processed_acceptance,
                     "observed_runs": observed_runs,
                     "acknowledged_runs": acknowledged_runs,
                     "exited_runs": exited_runs,
                     "recovery_actions": recovery_actions,
                     "reassigned_runs": reassigned_runs,
+                    "ready_task_ids": [
+                        item["object_id"]
+                        for item in self.store.list_runtime_objects(RuntimeObjectType.TASK.value)
+                        if item["status"] == "ready"
+                    ],
                     "checkpoint_id": checkpoint_result.data["checkpoint_id"],
                 },
             ),
@@ -341,6 +436,17 @@ class RuntimeHandler(CommandSupport):
             return cached
 
         latest_checkpoint = self.store.get_latest_checkpoint()
+        active_plan_revisions = sorted(
+            self.store.list_runtime_objects(RuntimeObjectType.PLAN_REVISION.value, status="active"),
+            key=lambda item: item.get("created_at", ""),
+        )
+        active_plan_revision = active_plan_revisions[-1] if active_plan_revisions else None
+        requirement_ledger_id = None if active_plan_revision is None else active_plan_revision.get("requirement_ledger_id")
+        active_directive_ids = [
+            item["object_id"]
+            for item in self.store.list_runtime_objects(RuntimeObjectType.DIRECTIVE.value)
+            if item["status"] == "applied"
+        ]
         reset_id = make_id("context_reset_request")
         marker = {
             "object_id": reset_id,
@@ -349,6 +455,12 @@ class RuntimeHandler(CommandSupport):
             "reason": command.payload["reason"],
             "checkpoint_id": command.payload.get("checkpoint_id") or (latest_checkpoint["checkpoint_id"] if latest_checkpoint else None),
             "next_event_cursor": command.payload.get("next_event_cursor", self.store.event_log_cursor()),
+            "active_directive_ids": active_directive_ids,
+            "active_plan_revision_id": None if active_plan_revision is None else active_plan_revision["object_id"],
+            "requirement_ledger_id": requirement_ledger_id,
+            "open_task_ids": self._open_tasks(),
+            "active_run_ids": self._active_runs(),
+            "latest_handoff_ids": self._latest_handoff_ids(),
             "created_at": utc_now(),
         }
         changeset = ChangeSet(

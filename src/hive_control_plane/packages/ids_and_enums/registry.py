@@ -32,6 +32,12 @@ CANONICAL_COMMANDS = (
     "request_context_reset",
 )
 
+COMMAND_ALIASES = {
+    "report_heartbeat": "record_heartbeat_observation",
+    "confirm_run_started": "acknowledge_run_started",
+    "start_run_recovery": "start_recovery",
+}
+
 CANONICAL_EVENTS = tuple(event.value for event in EventType)
 
 IDEMPOTENCY_KEY_RE = re.compile(r"^[a-z0-9_]+:[^:\s]+(?::[^:\s]+)+$")
@@ -39,3 +45,7 @@ IDEMPOTENCY_KEY_RE = re.compile(r"^[a-z0-9_]+:[^:\s]+(?::[^:\s]+)+$")
 
 def is_valid_idempotency_key(key: str) -> bool:
     return bool(IDEMPOTENCY_KEY_RE.match(key))
+
+
+def canonical_command_name(command_name: str) -> str:
+    return COMMAND_ALIASES.get(command_name, command_name)

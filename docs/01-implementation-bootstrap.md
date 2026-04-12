@@ -7,16 +7,18 @@
 - 仓库目录按蓝图重组到 `config/`、`migrations/sqlite/`、`schemas/canonical/`、`src/hive_control_plane/packages/*`
 - `runtime_objects`、`compiled_artifact_metadata`、`compilation_batches`、`checkpoints` 形成 durable baseline
 - command surface 覆盖 `submit_user_input` 到 `request_context_reset`
+- `RequirementLedger` 已作为独立 runtime object 落地，并通过 `PlanRevision.requirement_ledger_id` 挂接
+- raw input 去重已从单 `content_hash` 升级为 `source + content hash + hour bucket`
 - 已补齐 `report_run_exit`、`record_heartbeat_observation`、`request_soft_cancel`、`request_hard_kill`、`start_recovery`、`rehydrate_and_reassign`、`reconcile_once`、`request_context_reset`
 - `run_contract` 与 `session_scaffold` 已进入 compile -> pointer -> dispatch 主链
 - `Codex-first` adapter 改为真实最小集成；`fake adapter` 保持确定性回归
 - `activate_compiled_artifacts` 已收口为单一 activate transaction，不再在 `ChangeSet` 外先改 metadata / batch 状态
+- path lock 冲突检测、directive backlog replan、context reset 恢复输入已进入 runtime 主链
 
 明确未做：
 
 - richer `ExecutionPackageArtifact`
 - `EvidencePackArtifact` 自动编译链
-- `rehydrate + reassign`
 - `restore / soft_cancel / hard_kill` fidelity hard dependency
 - rich UI / dashboard
 - multi-writer / multi-repo
@@ -70,6 +72,7 @@ var/
 
 - `Directive`
 - `PlanRevision`
+- `RequirementLedger`
 - `Phase`
 - `Task`
 - `DispatchIntent`
@@ -85,6 +88,12 @@ var/
 - `Checkpoint`
 
 authoritative truth 仍然是 `runtime_objects`；artifact / scaffold / dossier 仍然只是 derived durable state。
+
+`RequirementLedger` 当前以独立 object 存在，但仍然服从既有 truth hierarchy：
+
+- `PlanRevision / Task / AgentRun` 仍是运行时事实主链
+- ledger 负责回答“还有哪些能力未完成、哪些已 accepted / blocked”
+- `SessionScaffold.requirement_feature_coverage_view` 只从 ledger 派生，不反向主导 runtime truth
 
 ## 已落地命令
 
@@ -102,12 +111,15 @@ authoritative truth 仍然是 `runtime_objects`；artifact / scaffold / dossier 
 - `launch_run`
 - `acknowledge_run_started`
 - `record_heartbeat_observation`
+- `report_heartbeat`（兼容别名，内部归一到 `record_heartbeat_observation`）
 - `report_run_exit`
+- `confirm_run_started`（兼容别名，内部归一到 `acknowledge_run_started`）
 - `request_soft_cancel`
 - `request_hard_kill`
 - `submit_handoff`
 - `run_acceptance`
 - `start_recovery`
+- `start_run_recovery`（兼容别名，内部归一到 `start_recovery`）
 - `rehydrate_and_reassign`
 - `write_checkpoint`
 - `reconcile_once`
@@ -151,18 +163,29 @@ authoritative truth 仍然是 `runtime_objects`；artifact / scaffold / dossier 
 因此实现默认坚持：
 
 - `poll-first, callback-optional`
-- heartbeat 由 host-side observation 推导
+- heartbeat 由 host-side observation 推导，并推进 `last_heartbeat_at / lease_expires_at`
 - `launch_run` 先 durable marker，再触发 side effect
 - `request_soft_cancel` / `request_hard_kill` 只表示停止请求已发出，后续仍由 poll 与证据回收判定 live/dead
 - `restore_run` 继续只作为 probe；主恢复路径默认走 `rehydrate + reassign`
+
+## 当前对齐点
+
+当前实现已明确补齐以下设计收口点：
+
+- `Directive` 已带最小 impact analysis：`impact_scope`、`decision`、`required_actions`、`affected_task_ids`
+- `compile_plan` 在 replan 路径会 supersede 旧 `PlanRevision / Task / RequirementLedger`
+- `run_acceptance` 会把 evidence、acceptance 结果回写到 ledger entry
+- `prepare_dispatch` 会基于 path lock 做最小冲突检测，并发出 `LockConflictDetected`
+- `reconcile_once` 固定按 `outbox -> lease/timeout -> acceptance -> recovery -> directive backlog -> checkpoint` 推进
+- `request_context_reset` 会记录 `requirement_ledger_id`、open tasks、active runs、latest handoffs
 
 ## 测试覆盖
 
 当前测试门包含：
 
-- `conformance`: artifact compile gate、dispatch gate、launch ambiguity recovery
+- `conformance`: artifact compile gate、dispatch gate、launch ambiguity recovery、raw input dedupe、directive impact analysis、ledger 回写、lock conflict、heartbeat alias、context reset / scaffold refs
 - `integration`: registry / schema gate、手动 gated Codex smoke
-- `e2e`: 场景 A 新项目启动、场景 B runtime directive supersession、场景 C timeout recovery
+- `e2e`: 场景 A 新项目启动、场景 B runtime directive supersession + active run disposition、场景 C timeout recovery、场景 D runtime directive backlog replan
 
 运行：
 
