@@ -1,0 +1,14 @@
+{
+  "state_root": "var/state",
+  "artifact_root": "var/artifacts",
+  "log_root": "var/logs",
+  "workspace_root": "var/workspaces",
+  "export_root": "var/exports",
+  "sqlite_path": "var/state/hive.sqlite3",
+  "migrations_root": "migrations/sqlite",
+  "codex": {
+    "binary": "codex",
+    "model": null,
+    "timeout_seconds": 3600
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "run_contract_id",
+    "role",
+    "objective",
+    "constraints",
+    "done_criteria",
+    "validation_method",
+    "handoff_requirements"
+  ],
+  "properties": {
+    "run_contract_id": {"type": "string"},
+    "role": {"type": "string"},
+    "objective": {"type": "string"},
+    "constraints": {"type": "array", "items": {"type": "string"}},
+    "done_criteria": {"type": "array", "items": {"type": "string"}},
+    "validation_method": {"type": "array", "items": {"type": "string"}},
+    "handoff_requirements": {"type": "array", "items": {"type": "string"}}
+  }
+}

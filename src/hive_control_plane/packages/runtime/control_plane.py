@@ -1,0 +1,100 @@
+from __future__ import annotations
+
+from hive_control_plane.packages.acceptance.service import AcceptanceHandler
+from hive_control_plane.packages.checkpointing.service import CheckpointHandler
+from hive_control_plane.packages.directives.service import DirectiveHandler
+from hive_control_plane.packages.eventing.publisher import OutboxPublisher
+from hive_control_plane.packages.intake.service import IntakeHandler
+from hive_control_plane.packages.planning.service import PlanningHandler
+from hive_control_plane.packages.recovery.service import RecoveryHandler
+from hive_control_plane.packages.runs.service import RunsHandler
+from hive_control_plane.packages.runtime.context import ControlPlaneContext
+from hive_control_plane.packages.runtime.service import RuntimeHandler
+from hive_control_plane.packages.schema_validation.commands import CommandEnvelope, CommandResult
+
+
+class HiveControlPlane:
+    def __init__(self, context: ControlPlaneContext) -> None:
+        self.context = context
+        self.store = context.store
+        self.artifact_store = context.artifact_store
+        self.adapter = context.adapter
+        self.publisher = OutboxPublisher(context.store)
+
+        self.intake = IntakeHandler(context)
+        self.directives = DirectiveHandler(context)
+        self.planning = PlanningHandler(context)
+        self.runs = RunsHandler(context)
+        self.acceptance = AcceptanceHandler(context)
+        self.recovery = RecoveryHandler(context)
+        self.checkpointing = CheckpointHandler(context)
+        self.runtime = RuntimeHandler(context, runs=self.runs, recovery=self.recovery, checkpointing=self.checkpointing)
+
+    def submit_user_input(self, command: CommandEnvelope) -> CommandResult:
+        return self.intake.submit_user_input(command)
+
+    def compile_directive(self, command: CommandEnvelope) -> CommandResult:
+        return self.directives.compile_directive(command)
+
+    def compile_plan(self, command: CommandEnvelope) -> CommandResult:
+        return self.planning.compile_plan(command)
+
+    def qualify_task(self, command: CommandEnvelope) -> CommandResult:
+        return self.planning.qualify_task(command)
+
+    def prepare_compilation_batch(self, command: CommandEnvelope) -> CommandResult:
+        return self.planning.prepare_compilation_batch(command)
+
+    def compile_product_spec(self, command: CommandEnvelope) -> CommandResult:
+        return self.planning.compile_product_spec(command)
+
+    def compile_task_graph(self, command: CommandEnvelope) -> CommandResult:
+        return self.planning.compile_task_graph(command)
+
+    def compile_run_contract(self, command: CommandEnvelope) -> CommandResult:
+        return self.planning.compile_run_contract(command)
+
+    def compile_session_scaffold(self, command: CommandEnvelope) -> CommandResult:
+        return self.planning.compile_session_scaffold(command)
+
+    def activate_compiled_artifacts(self, command: CommandEnvelope) -> CommandResult:
+        return self.planning.activate_compiled_artifacts(command)
+
+    def prepare_dispatch(self, command: CommandEnvelope) -> CommandResult:
+        return self.runs.prepare_dispatch(command)
+
+    def launch_run(self, command: CommandEnvelope) -> CommandResult:
+        return self.runs.launch_run(command)
+
+    def acknowledge_run_started(self, command: CommandEnvelope) -> CommandResult:
+        return self.runs.acknowledge_run_started(command)
+
+    def report_run_exit(self, command: CommandEnvelope) -> CommandResult:
+        return self.runs.report_run_exit(command)
+
+    def submit_handoff(self, command: CommandEnvelope) -> CommandResult:
+        return self.acceptance.submit_handoff(command)
+
+    def run_acceptance(self, command: CommandEnvelope) -> CommandResult:
+        return self.acceptance.run_acceptance(command)
+
+    def start_recovery(self, command: CommandEnvelope) -> CommandResult:
+        return self.recovery.start_recovery(command)
+
+    def write_checkpoint(self, command: CommandEnvelope) -> CommandResult:
+        return self.checkpointing.write_checkpoint(command)
+
+    def reconcile_once(self, command: CommandEnvelope) -> CommandResult:
+        return self.runtime.reconcile_once(command)
+
+    def request_context_reset(self, command: CommandEnvelope) -> CommandResult:
+        return self.runtime.request_context_reset(command)
+
+    def poll_run(self, run_id: str):  # type: ignore[no-untyped-def]
+        return self.runs.poll_run(run_id)
+
+    def collect_logs(self, run_id: str):  # type: ignore[no-untyped-def]
+        return self.runs.collect_logs(run_id)
+
+    def collect_artifacts(self, run_id: str):  # type: ignore[no-untyped-def]
+        return self.runs.collect_artifacts(run_id)

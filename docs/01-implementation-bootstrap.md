@@ -1,52 +1,67 @@
-# Hive 实现仓第一阶段说明
+# Hive 实现仓说明
 
 ## 当前实现范围
 
-本仓当前只实现 `Hive-Design` 中 Phase 1 的最小落地包，目标是把设计协议映射成稳定、可持续扩展的代码骨架，而不是继续扩展概念。
+本仓当前实现 `Hive-Design` 中已收口的 `MVP + vNext Phase 1`：
 
-已覆盖：
-
-- 仓库基础结构与清晰模块边界
-- MVP 主链 runtime objects 的统一持久化
-- vNext Phase 1 所需最小 compiled artifact metadata / compilation batch / pointer carrier
-- Phase 1 命令与 handler skeleton
-- `metadata row + payload root` durable 机制
-- `Codex-first` adapter contract 与 `fake adapter` 闭环
-- conformance tests 最小骨架
+- 仓库目录按蓝图重组到 `config/`、`migrations/sqlite/`、`schemas/canonical/`、`src/hive_control_plane/packages/*`
+- `runtime_objects`、`compiled_artifact_metadata`、`compilation_batches`、`checkpoints` 形成 durable baseline
+- command surface 覆盖 `submit_user_input` 到 `request_context_reset`
+- 已补齐 `report_run_exit`、`start_recovery`、`reconcile_once`、`request_context_reset`
+- `run_contract` 与 `session_scaffold` 已进入 compile -> pointer -> dispatch 主链
+- `Codex-first` adapter 改为真实最小集成；`fake adapter` 保持确定性回归
 
 明确未做：
 
-- multi-writer / multi-repo
+- richer `ExecutionPackageArtifact`
+- `EvidencePackArtifact` 自动编译链
+- `rehydrate + reassign`
+- `restore / soft_cancel / hard_kill` fidelity hard dependency
 - rich UI / dashboard
-- 复杂 policy engine
-- 完整人工审批流
-- 把 artifact / scaffold / dossier 变成 authoritative truth
-- 把 callback / restore / soft_cancel / hard_kill 升级成 hard dependency
+- multi-writer / multi-repo
 
 ## 目录结构
 
 ```text
+config/
+migrations/sqlite/
+schemas/canonical/
 apps/control_plane/
 docs/
 src/hive_control_plane/
-  foundation/
-  storage/
-  commands/
-  handlers/
-  adapters/
-  conformance/
-  fixtures/
+  control_plane/
+  packages/
+    ids_and_enums/
+    schema_validation/
+    persistence/
+    changesets/
+    intake/
+    directives/
+    planning/
+    runs/
+    acceptance/
+    recovery/
+    checkpointing/
+    eventing/
+    runtime/
+    adapters/
+    conformance/
 tests/
 var/
 ```
 
 模块边界：
 
-- `foundation`: IDs、枚举、对象模型、命令 envelope
-- `storage`: SQLite migration、change set apply、outbox/event log、artifact store
-- `handlers`: 命令 owning handler
-- `adapters`: executor adapter contract、codex fallback stub、fake adapter
-- `conformance`: fixture 与 gate helper
+- `ids_and_enums`: canonical IDs、状态、事件、命令 registry
+- `schema_validation`: command envelope 与 payload 校验
+- `persistence`: SQLite + artifact store
+- `changesets`: authoritative mutation primitives
+- `planning`: plan/task/artifact compile 与 pointer activation
+- `runs`: dispatch、launch、ack、exit、host-side observation
+- `acceptance`: handoff ingest 与 acceptance decision
+- `recovery`: launch ambiguity / timeout / stale lock recovery baseline
+- `runtime`: `reconcile_once` 与 context reset
+- `adapters/codex`: 基于 `codex exec --json` 的真实最小集成
 
 ## 已落地对象
 
@@ -63,37 +78,39 @@ var/
 - `Issue`
 - `Lock`
 - `RecoveryAction`
+- `ContextResetRequest`
 - `CompilationBatch`
 - `CompiledArtifactMetadata`
 - `Checkpoint`
 
-其中 authoritative truth 仍然是 runtime object rows；compiled artifacts 只作为 derived durable state，并由 pointer carrier 引用。
+authoritative truth 仍然是 `runtime_objects`；artifact / scaffold / dossier 仍然只是 derived durable state。
 
 ## 已落地命令
-
-已实现或提供清晰 skeleton：
 
 - `submit_user_input`
 - `compile_directive`
 - `compile_plan`
 - `qualify_task`
-- `prepare_dispatch`
-- `launch_run`
-- `acknowledge_run_started`
-- `confirm_run_started`
-- `submit_handoff`
-- `run_acceptance`
-- `write_checkpoint`
 - `prepare_compilation_batch`
 - `compile_product_spec`
 - `compile_task_graph`
 - `compile_run_contract`
 - `compile_session_scaffold`
 - `activate_compiled_artifacts`
+- `prepare_dispatch`
+- `launch_run`
+- `acknowledge_run_started`
+- `report_run_exit`
+- `submit_handoff`
+- `run_acceptance`
+- `start_recovery`
+- `write_checkpoint`
+- `reconcile_once`
+- `request_context_reset`
 
 ## Durable 机制
 
-已严格区分两个边界：
+严格区分两个边界：
 
 1. `prepare_compilation_batch` / `compile_*`
    - 写 batch row
@@ -106,33 +123,43 @@ var/
    - supersede 旧 artifact
    - 写 outbox
 
-不允许在 payload 未落盘前切换 pointer。
+不允许在 payload 未落盘前切 active pointer。
 
-## 当前最小闭环
+## Codex First Fallback 口径
 
-已能通过 fake adapter 跑通：
+当前 `Codex` adapter 只把以下能力当作 hard dependency：
 
-- compile -> dispatch -> handoff -> acceptance
+- `launch_run`
+- `poll_run`
+- `collect_logs`
+- `collect_artifacts`
+- workspace isolation baseline
 
-已覆盖关键约束：
+当前明确不是 hard dependency：
 
-- launch ambiguity 不重复派发
-- compiled artifact pointer 不会早于 payload durable 切换
+- callback delivery fidelity
+- built-in heartbeat fidelity
+- `restore_run` fidelity
+- `soft_cancel` fidelity
+- `hard_kill` fidelity
 
-## 尚未实现内容
+因此实现默认坚持：
 
-- `ExecutionPackageArtifact` richer structure
-- `EvidencePackArtifact` 真实编译链
-- host-side timeout / recovery worker 完整闭环
-- restore / soft_cancel / hard_kill 真实能力验证
-- richer acceptance engine
-- scenario B/C 全量 e2e
+- `poll-first, callback-optional`
+- heartbeat 由 host-side observation 推导
+- `launch_run` 先 durable marker，再触发 side effect
+- stop / kill / restore 问题继续保留在实验 backlog
 
-## 下一阶段计划
+## 测试覆盖
 
-下一阶段优先级：
+当前测试门包含：
 
-1. 补全 recovery / reconcile path
-2. 扩展 `ExecutionPackageArtifact` 与 evidence/spec pipeline
-3. 增加更多 conformance fixtures 与 stale lock / timeout tests
-4. 开始真实 adapter experiments，并将结果回写 capability profile
+- `conformance`: artifact compile gate、dispatch gate、launch ambiguity recovery
+- `integration`: registry / schema gate、手动 gated Codex smoke
+- `e2e`: 场景 A 新项目启动、场景 B runtime directive supersession、场景 C timeout recovery
+
+运行：
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```

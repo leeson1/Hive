@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "requirement_feature_coverage_view",
+    "recent_progress_digest",
+    "workspace_bootstrap_entry",
+    "baseline_smoke_check_contract",
+    "read_first_manifest"
+  ],
+  "properties": {
+    "requirement_feature_coverage_view": {"type": "object"},
+    "recent_progress_digest": {"type": "object"},
+    "workspace_bootstrap_entry": {"type": "object"},
+    "baseline_smoke_check_contract": {"type": "object"},
+    "read_first_manifest": {"type": "object"}
+  }
+}

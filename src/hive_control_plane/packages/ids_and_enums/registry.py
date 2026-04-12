@@ -1,0 +1,37 @@
+from __future__ import annotations
+
+import re
+
+from hive_control_plane.packages.ids_and_enums.enums import EventType
+
+
+CANONICAL_COMMANDS = (
+    "submit_user_input",
+    "compile_directive",
+    "compile_plan",
+    "qualify_task",
+    "prepare_compilation_batch",
+    "compile_product_spec",
+    "compile_task_graph",
+    "compile_run_contract",
+    "compile_session_scaffold",
+    "activate_compiled_artifacts",
+    "prepare_dispatch",
+    "launch_run",
+    "acknowledge_run_started",
+    "report_run_exit",
+    "submit_handoff",
+    "run_acceptance",
+    "write_checkpoint",
+    "start_recovery",
+    "reconcile_once",
+    "request_context_reset",
+)
+
+CANONICAL_EVENTS = tuple(event.value for event in EventType)
+
+IDEMPOTENCY_KEY_RE = re.compile(r"^[a-z0-9_]+:[^:\s]+(?::[^:\s]+)+$")
+
+
+def is_valid_idempotency_key(key: str) -> bool:
+    return bool(IDEMPOTENCY_KEY_RE.match(key))
