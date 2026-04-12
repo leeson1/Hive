@@ -13,7 +13,7 @@ from hive_control_plane.packages.runtime.control_plane import HiveControlPlane
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def build_fake_control_plane(tmpdir: TemporaryDirectory) -> HiveControlPlane:
+def build_fake_control_plane(tmpdir: TemporaryDirectory, *, adapter=None) -> HiveControlPlane:
     root = Path(tmpdir.name)
     paths = RuntimePaths(
         state_root=root / "state",
@@ -28,7 +28,7 @@ def build_fake_control_plane(tmpdir: TemporaryDirectory) -> HiveControlPlane:
     context = ControlPlaneContext(
         store=store,
         artifact_store=ArtifactStore(paths.artifact_root),
-        adapter=FakeCodexAdapter(),
+        adapter=adapter or FakeCodexAdapter(),
         paths=paths,
         config={"codex": {"binary": "codex", "model": None}},
     )

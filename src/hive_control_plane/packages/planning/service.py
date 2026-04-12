@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
-from hive_control_plane.packages.changesets.models import ChangeDelta, ChangeSet, OutboxEvent
+from hive_control_plane.packages.changesets.models import ArtifactMetadataDelta, ChangeDelta, ChangeSet, CompilationBatchDelta, OutboxEvent
 from hive_control_plane.packages.ids_and_enums.enums import (
     ArtifactStatus,
     ArtifactType,
@@ -139,6 +139,7 @@ class PlanningHandler(CommandSupport):
         if cached:
             return cached
 
+        changeset_id = make_id("changeset")
         compilation_batch_id = make_id("compilation_batch")
         batch = {
             "compilation_batch_id": compilation_batch_id,
@@ -148,16 +149,34 @@ class PlanningHandler(CommandSupport):
             "compiled_at": utc_now(),
             "input_refs": command.payload.get("input_refs", []),
             "output_refs": [],
-            "prepare_changeset_id": make_id("changeset"),
+            "prepare_changeset_id": changeset_id,
+            "activate_changeset_id": None,
             "pending_pointer_updates": command.payload.get("pending_pointer_updates", []),
         }
-        self.store.insert_compilation_batch(batch)
+        self.store.apply_changeset(
+            ChangeSet(
+                changeset_id=changeset_id,
+                command_name=command.command_name,
+                command_id=command.command_id,
+                idempotency_key=command.idempotency_key,
+                issued_at=command.issued_at,
+                actor_ref=command.issuer_ref,
+                correlation_id=command.correlation_id,
+                compilation_batch_deltas=[
+                    CompilationBatchDelta(compilation_batch_id=compilation_batch_id, before=None, after=batch)
+                ],
+            )
+        )
         return self._finalize(command, CommandResult(command_name=command.command_name, command_id=command.command_id, status="committed", data={"compilation_batch_id": compilation_batch_id}))
 
     def _compile_artifact(self, command: CommandEnvelope, artifact_type: ArtifactType, pointer_scope: PointerScope, payload: Dict[str, Any]) -> CommandResult:
         cached = self._cached(command)
         if cached:
             return cached
+
+        batch = self.store.get_compilation_batch(command.payload["compilation_batch_id"])
+        if batch is None:
+            raise ValueError(f"compilation batch missing: {command.payload['compilation_batch_id']}")
 
         artifact_id = f"{artifact_type.value}_{make_id('artifact')}"
         payload_info = self.artifact_store.write_payload(artifact_type.value, artifact_id, payload)
@@ -176,12 +195,39 @@ class PlanningHandler(CommandSupport):
             "plan_revision_id": command.payload.get("plan_revision_id"),
             "dispatch_intent_id": command.payload.get("dispatch_intent_id"),
             "directive_id": command.payload.get("directive_id"),
+            "checkpoint_id": command.payload.get("checkpoint_id"),
+            "superseded_by_ref": None,
+            "activation_changeset_id": None,
+            "is_embedded_payload": False,
+            "payload_inline_json": None,
         }
-        self.store.insert_artifact_metadata(metadata)
-        batch = self.store.get_compilation_batch(command.payload["compilation_batch_id"])
         outputs = list(batch["output_refs"])
         outputs.append(artifact_id)
-        self.store.update_compilation_batch(command.payload["compilation_batch_id"], output_refs=outputs)
+        updated_batch = dict(batch)
+        updated_batch["output_refs"] = outputs
+        changeset = ChangeSet(
+            changeset_id=make_id("changeset"),
+            command_name=command.command_name,
+            command_id=command.command_id,
+            idempotency_key=command.idempotency_key,
+            issued_at=command.issued_at,
+            actor_ref=command.issuer_ref,
+            correlation_id=command.correlation_id,
+            artifact_metadata_deltas=[ArtifactMetadataDelta(artifact_id=artifact_id, before=None, after=metadata)],
+            compilation_batch_deltas=[
+                CompilationBatchDelta(compilation_batch_id=batch["compilation_batch_id"], before=batch, after=updated_batch)
+            ],
+            outbox_events=[
+                OutboxEvent(
+                    make_id("event"),
+                    EventType.COMPILED_ARTIFACT_PREPARED.value,
+                    {"object_type": "CompilationBatch", "object_id": batch["compilation_batch_id"]},
+                    command.idempotency_key,
+                    {"artifact_id": artifact_id, "artifact_type": artifact_type.value},
+                )
+            ],
+        )
+        self.store.apply_changeset(changeset)
         return self._finalize(command, CommandResult(command_name=command.command_name, command_id=command.command_id, status="committed", data={"artifact_id": artifact_id}))
 
     def _default_run_contract(self, command: CommandEnvelope) -> Dict[str, Any]:
@@ -288,8 +334,17 @@ class PlanningHandler(CommandSupport):
         if cached:
             return cached
 
-        deltas: List[ChangeDelta] = []
+        batch = self.store.get_compilation_batch(command.payload["compilation_batch_id"])
+        if batch is None:
+            raise ValueError(f"compilation batch missing: {command.payload['compilation_batch_id']}")
+
+        activation_changeset_id = make_id("changeset")
         carrier_updates: Dict[str, Dict[str, Any]] = {}
+        carrier_originals: Dict[str, Dict[str, Any]] = {}
+        metadata_deltas: List[ArtifactMetadataDelta] = []
+        superseded_events: List[OutboxEvent] = []
+        previous_refs: List[str] = []
+
         for update in command.payload["pointer_updates"]:
             metadata = self.store.get_artifact_metadata(update["artifact_id"])
             if metadata is None:
@@ -302,24 +357,54 @@ class PlanningHandler(CommandSupport):
                 carrier = self.store.get_runtime_object(update["carrier_id"])
                 if carrier is None:
                     raise ValueError(f"carrier missing: {update['carrier_id']}")
+                carrier_originals[update["carrier_id"]] = dict(carrier)
                 carrier_updates[update["carrier_id"]] = carrier
-            before = dict(carrier)
             previous_ref = carrier.get(update["pointer_field"])
             carrier[update["pointer_field"]] = metadata["artifact_id"]
-            deltas.append(ChangeDelta(object_type=carrier["object_type"], object_id=carrier["object_id"], before=before, after=carrier))
-            self.store.update_artifact_metadata(metadata["artifact_id"], status=ArtifactStatus.ACTIVE.value)
+            next_metadata = dict(metadata)
+            next_metadata["status"] = ArtifactStatus.ACTIVE.value
+            next_metadata["activation_changeset_id"] = activation_changeset_id
+            metadata_deltas.append(
+                ArtifactMetadataDelta(artifact_id=metadata["artifact_id"], before=metadata, after=next_metadata)
+            )
             if previous_ref:
                 previous_metadata = self.store.get_artifact_metadata(previous_ref)
                 if previous_metadata:
-                    self.store.update_artifact_metadata(previous_ref, status=ArtifactStatus.SUPERSEDED.value, superseded_by_ref=metadata["artifact_id"])
+                    previous_refs.append(previous_ref)
+                    superseded_metadata = dict(previous_metadata)
+                    superseded_metadata["status"] = ArtifactStatus.SUPERSEDED.value
+                    superseded_metadata["superseded_by_ref"] = metadata["artifact_id"]
+                    metadata_deltas.append(
+                        ArtifactMetadataDelta(
+                            artifact_id=previous_metadata["artifact_id"],
+                            before=previous_metadata,
+                            after=superseded_metadata,
+                        )
+                    )
+                    superseded_events.append(
+                        OutboxEvent(
+                            make_id("event"),
+                            EventType.COMPILED_ARTIFACT_SUPERSEDED.value,
+                            {"object_type": "CompiledArtifactMetadata", "object_id": previous_metadata["artifact_id"]},
+                            command.idempotency_key,
+                            {"artifact_id": previous_metadata["artifact_id"], "superseded_by_ref": metadata["artifact_id"]},
+                        )
+                    )
 
-        self.store.update_compilation_batch(
-            command.payload["compilation_batch_id"],
-            status=CompilationBatchStatus.COMPILED.value,
-            activate_changeset_id=make_id("changeset"),
-        )
+        deltas = [
+            ChangeDelta(
+                object_type=carrier["object_type"],
+                object_id=carrier_id,
+                before=carrier_originals[carrier_id],
+                after=carrier,
+            )
+            for carrier_id, carrier in carrier_updates.items()
+        ]
+        updated_batch = dict(batch)
+        updated_batch["status"] = CompilationBatchStatus.COMPILED.value
+        updated_batch["activate_changeset_id"] = activation_changeset_id
         changeset = ChangeSet(
-            changeset_id=make_id("changeset"),
+            changeset_id=activation_changeset_id,
             command_name=command.command_name,
             command_id=command.command_id,
             idempotency_key=command.idempotency_key,
@@ -327,8 +412,26 @@ class PlanningHandler(CommandSupport):
             actor_ref=command.issuer_ref,
             correlation_id=command.correlation_id,
             object_deltas=deltas,
+            artifact_metadata_deltas=metadata_deltas,
+            compilation_batch_deltas=[
+                CompilationBatchDelta(
+                    compilation_batch_id=batch["compilation_batch_id"],
+                    before=batch,
+                    after=updated_batch,
+                )
+            ],
             outbox_events=[
-                OutboxEvent(make_id("event"), EventType.COMPILED_ARTIFACT_ACTIVATED.value, {"object_type": "CompilationBatch", "object_id": command.payload["compilation_batch_id"]}, command.idempotency_key, {"artifact_ids": [u["artifact_id"] for u in command.payload["pointer_updates"]]})
+                OutboxEvent(
+                    make_id("event"),
+                    EventType.COMPILED_ARTIFACT_ACTIVATED.value,
+                    {"object_type": "CompilationBatch", "object_id": command.payload["compilation_batch_id"]},
+                    command.idempotency_key,
+                    {
+                        "artifact_ids": [u["artifact_id"] for u in command.payload["pointer_updates"]],
+                        "previous_refs": previous_refs,
+                    },
+                ),
+                *superseded_events,
             ],
         )
         self.store.apply_changeset(changeset)

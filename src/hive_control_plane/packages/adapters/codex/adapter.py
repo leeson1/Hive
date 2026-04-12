@@ -42,8 +42,8 @@ class CodexAdapter(ExecutorAdapter):
             collect_artifacts="yes",
             workspace_isolation="yes",
             restore_run="best_effort",
-            soft_cancel="unsupported",
-            hard_kill="unsupported",
+            soft_cancel="best_effort",
+            hard_kill="best_effort",
             heartbeat="host_side",
         )
 
@@ -154,7 +154,15 @@ class CodexAdapter(ExecutorAdapter):
         return self.poll_run(run_id)
 
     def soft_cancel(self, run_id: str) -> bool:
-        return False
+        handle = self._runs.get(run_id)
+        if handle is None or handle.process.poll() is not None:
+            return False
+        handle.process.terminate()
+        return True
 
     def hard_kill(self, run_id: str) -> bool:
-        return False
+        handle = self._runs.get(run_id)
+        if handle is None or handle.process.poll() is not None:
+            return False
+        handle.process.kill()
+        return True

@@ -14,6 +14,8 @@ class FakeRunState:
     artifacts: List[str] = field(default_factory=list)
     adapter_run_ref: Optional[str] = None
     exit_code: int = 0
+    soft_cancel_requested: bool = False
+    hard_kill_requested: bool = False
 
 
 class FakeCodexAdapter(ExecutorAdapter):
@@ -31,8 +33,8 @@ class FakeCodexAdapter(ExecutorAdapter):
             collect_artifacts="yes",
             workspace_isolation="yes",
             restore_run="best_effort",
-            soft_cancel="unsupported",
-            hard_kill="unsupported",
+            soft_cancel="best_effort",
+            hard_kill="best_effort",
             heartbeat="host_side",
         )
 
@@ -85,7 +87,15 @@ class FakeCodexAdapter(ExecutorAdapter):
         return PollResult(run_id=run_id, state=state.poll_state, adapter_run_ref=state.adapter_run_ref, exit_code=state.exit_code)
 
     def soft_cancel(self, run_id: str) -> bool:
-        return False
+        if run_id not in self.runs:
+            return False
+        self.runs[run_id].soft_cancel_requested = True
+        self.runs[run_id].logs.append("soft_cancel_requested")
+        return True
 
     def hard_kill(self, run_id: str) -> bool:
-        return False
+        if run_id not in self.runs:
+            return False
+        self.runs[run_id].hard_kill_requested = True
+        self.runs[run_id].logs.append("hard_kill_requested")
+        return True

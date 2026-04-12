@@ -23,6 +23,27 @@ class LockDelta:
 
 
 @dataclass
+class ArtifactMetadataDelta:
+    artifact_id: str
+    before: Optional[JsonDict]
+    after: Optional[JsonDict]
+
+
+@dataclass
+class CompilationBatchDelta:
+    compilation_batch_id: str
+    before: Optional[JsonDict]
+    after: Optional[JsonDict]
+
+
+@dataclass
+class CheckpointDelta:
+    checkpoint_id: str
+    before: Optional[JsonDict]
+    after: Optional[JsonDict]
+
+
+@dataclass
 class OutboxEvent:
     event_id: str
     event_type: str
@@ -52,6 +73,9 @@ class ChangeSet:
     correlation_id: str
     object_deltas: List[ChangeDelta] = field(default_factory=list)
     lock_deltas: List[LockDelta] = field(default_factory=list)
+    artifact_metadata_deltas: List[ArtifactMetadataDelta] = field(default_factory=list)
+    compilation_batch_deltas: List[CompilationBatchDelta] = field(default_factory=list)
+    checkpoint_deltas: List[CheckpointDelta] = field(default_factory=list)
     outbox_events: List[OutboxEvent] = field(default_factory=list)
     external_side_effects: List[SideEffectToken] = field(default_factory=list)
     reconciliation_markers: List[JsonDict] = field(default_factory=list)

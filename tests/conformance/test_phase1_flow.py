@@ -1,10 +1,33 @@
 import unittest
 from tempfile import TemporaryDirectory
 
+from hive_control_plane.packages.adapters.base.adapter import CapabilityProfile
+from hive_control_plane.packages.adapters.fake.adapter import FakeCodexAdapter
 from hive_control_plane.packages.ids_and_enums.enums import RuntimeObjectType
 from hive_control_plane.packages.schema_validation.commands import make_command
 
 from tests.support import build_fake_control_plane
+
+
+class MissingCapabilityAdapter(FakeCodexAdapter):
+    def get_capability_profile(self) -> CapabilityProfile:
+        return CapabilityProfile(
+            name=self.name,
+            launch_run="yes",
+            poll_run="no",
+            collect_logs="yes",
+            collect_artifacts="yes",
+            workspace_isolation="yes",
+            restore_run="best_effort",
+            soft_cancel="best_effort",
+            hard_kill="best_effort",
+            heartbeat="host_side",
+        )
+
+
+class RestoreUnavailableAdapter(FakeCodexAdapter):
+    def restore_run(self, run_id: str):  # type: ignore[no-untyped-def]
+        return None
 
 
 class HivePhase1FlowTests(unittest.TestCase):
@@ -15,6 +38,18 @@ class HivePhase1FlowTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.control_plane.store.close()
         self.tmpdir.cleanup()
+
+    def _bootstrap_ready_task(self):  # type: ignore[no-untyped-def]
+        submit = self.control_plane.submit_user_input(make_command("submit_user_input", {"source": "user", "content": "bootstrap"}, idempotency_key="input:helper:1"))
+        directive = self.control_plane.compile_directive(make_command("compile_directive", {"raw_input_ref": submit.data["raw_input_id"]}, idempotency_key="directive:helper:1"))
+        plan = self.control_plane.compile_plan(make_command("compile_plan", {"directive_id": directive.data["directive_id"]}, idempotency_key="plan:helper:1"))
+        task_id = plan.data["task_id"]
+        plan_revision_id = plan.data["plan_revision_id"]
+        self.control_plane.qualify_task(make_command("qualify_task", {"task_id": task_id, "plan_revision_id": plan_revision_id, "phase_id": plan.data["phase_id"]}, idempotency_key=f"qualify:{task_id}:helper"))
+        batch = self.control_plane.prepare_compilation_batch(make_command("prepare_compilation_batch", {"trigger_ref": task_id, "target_plan_revision_id": plan_revision_id}, idempotency_key="compile_batch:helper:1"))
+        run_contract = self.control_plane.compile_run_contract(make_command("compile_run_contract", {"compilation_batch_id": batch.data["compilation_batch_id"], "task_id": task_id, "plan_revision_id": plan_revision_id}, idempotency_key="compile_run_contract:helper:1"))
+        session_scaffold = self.control_plane.compile_session_scaffold(make_command("compile_session_scaffold", {"compilation_batch_id": batch.data["compilation_batch_id"], "task_id": task_id, "plan_revision_id": plan_revision_id}, idempotency_key="compile_session_scaffold:helper:1"))
+        return plan, task_id, plan_revision_id, batch, run_contract, session_scaffold
 
     def test_compile_dispatch_handoff_acceptance_golden_path(self) -> None:
         submit = self.control_plane.submit_user_input(
@@ -289,6 +324,157 @@ class HivePhase1FlowTests(unittest.TestCase):
 
         plan_revision = self.control_plane.store.get_runtime_object(plan.data["plan_revision_id"])
         self.assertIsNone(plan_revision["product_spec_ref"])
+
+    def test_activate_failure_keeps_metadata_and_batch_pending(self) -> None:
+        submit = self.control_plane.submit_user_input(make_command("submit_user_input", {"source": "user", "content": "activate failure"}, idempotency_key="input:activate_fail:1"))
+        directive = self.control_plane.compile_directive(make_command("compile_directive", {"raw_input_ref": submit.data["raw_input_id"]}, idempotency_key="directive:activate_fail:1"))
+        plan = self.control_plane.compile_plan(make_command("compile_plan", {"directive_id": directive.data["directive_id"]}, idempotency_key="plan:activate_fail:1"))
+        batch = self.control_plane.prepare_compilation_batch(make_command("prepare_compilation_batch", {"trigger_ref": directive.data["directive_id"], "target_plan_revision_id": plan.data["plan_revision_id"]}, idempotency_key="batch:activate_fail:1"))
+        first = self.control_plane.compile_product_spec(make_command("compile_product_spec", {"compilation_batch_id": batch.data["compilation_batch_id"], "plan_revision_id": plan.data["plan_revision_id"], "artifact_payload": {"name": "first"}}, idempotency_key="product_spec:activate_fail:1"))
+        second = self.control_plane.compile_task_graph(make_command("compile_task_graph", {"compilation_batch_id": batch.data["compilation_batch_id"], "plan_revision_id": plan.data["plan_revision_id"], "artifact_payload": {"task_nodes": [], "edges": []}}, idempotency_key="task_graph:activate_fail:1"))
+
+        with self.assertRaises(ValueError):
+            self.control_plane.activate_compiled_artifacts(
+                make_command(
+                    "activate_compiled_artifacts",
+                    {
+                        "compilation_batch_id": batch.data["compilation_batch_id"],
+                        "pointer_updates": [
+                            {"carrier_id": plan.data["plan_revision_id"], "pointer_field": "product_spec_ref", "artifact_id": first.data["artifact_id"]},
+                            {"carrier_id": "missing_carrier", "pointer_field": "task_graph_ref", "artifact_id": second.data["artifact_id"]},
+                        ],
+                    },
+                    idempotency_key="activate:activate_fail:1",
+                )
+            )
+
+        self.assertEqual("compiled_pending_activation", self.control_plane.store.get_artifact_metadata(first.data["artifact_id"])["status"])
+        self.assertEqual("compiled_pending_activation", self.control_plane.store.get_artifact_metadata(second.data["artifact_id"])["status"])
+        self.assertEqual("preparing", self.control_plane.store.get_compilation_batch(batch.data["compilation_batch_id"])["status"])
+        self.assertIsNone(self.control_plane.store.get_runtime_object(plan.data["plan_revision_id"])["product_spec_ref"])
+
+    def test_prepare_dispatch_rejects_non_ready_task(self) -> None:
+        submit = self.control_plane.submit_user_input(make_command("submit_user_input", {"source": "user", "content": "draft task"}, idempotency_key="input:draft:1"))
+        directive = self.control_plane.compile_directive(make_command("compile_directive", {"raw_input_ref": submit.data["raw_input_id"]}, idempotency_key="directive:draft:1"))
+        plan = self.control_plane.compile_plan(make_command("compile_plan", {"directive_id": directive.data["directive_id"]}, idempotency_key="plan:draft:1"))
+        batch = self.control_plane.prepare_compilation_batch(make_command("prepare_compilation_batch", {"trigger_ref": plan.data["task_id"]}, idempotency_key="batch:draft:1"))
+        run_contract = self.control_plane.compile_run_contract(make_command("compile_run_contract", {"compilation_batch_id": batch.data["compilation_batch_id"], "task_id": plan.data["task_id"]}, idempotency_key="run_contract:draft:1"))
+        session_scaffold = self.control_plane.compile_session_scaffold(make_command("compile_session_scaffold", {"compilation_batch_id": batch.data["compilation_batch_id"], "task_id": plan.data["task_id"]}, idempotency_key="session_scaffold:draft:1"))
+
+        with self.assertRaises(ValueError):
+            self.control_plane.prepare_dispatch(
+                make_command(
+                    "prepare_dispatch",
+                    {"task_id": plan.data["task_id"], "executor_profile_ref": "fake_codex", "run_contract_ref": run_contract.data["artifact_id"], "session_scaffold_ref": session_scaffold.data["artifact_id"]},
+                    idempotency_key="dispatch:draft:1",
+                )
+            )
+
+    def test_prepare_dispatch_rejects_capability_mismatch(self) -> None:
+        bad_tmpdir = TemporaryDirectory()
+        control_plane = build_fake_control_plane(bad_tmpdir, adapter=MissingCapabilityAdapter())
+        try:
+            submit = control_plane.submit_user_input(make_command("submit_user_input", {"source": "user", "content": "capability mismatch"}, idempotency_key="input:cap:1"))
+            directive = control_plane.compile_directive(make_command("compile_directive", {"raw_input_ref": submit.data["raw_input_id"]}, idempotency_key="directive:cap:1"))
+            plan = control_plane.compile_plan(make_command("compile_plan", {"directive_id": directive.data["directive_id"]}, idempotency_key="plan:cap:1"))
+            control_plane.qualify_task(make_command("qualify_task", {"task_id": plan.data["task_id"], "plan_revision_id": plan.data["plan_revision_id"], "phase_id": plan.data["phase_id"]}, idempotency_key="qualify:cap:1"))
+            batch = control_plane.prepare_compilation_batch(make_command("prepare_compilation_batch", {"trigger_ref": plan.data["task_id"]}, idempotency_key="batch:cap:1"))
+            run_contract = control_plane.compile_run_contract(make_command("compile_run_contract", {"compilation_batch_id": batch.data["compilation_batch_id"], "task_id": plan.data["task_id"]}, idempotency_key="run_contract:cap:1"))
+            session_scaffold = control_plane.compile_session_scaffold(make_command("compile_session_scaffold", {"compilation_batch_id": batch.data["compilation_batch_id"], "task_id": plan.data["task_id"]}, idempotency_key="session_scaffold:cap:1"))
+            with self.assertRaises(ValueError):
+                control_plane.prepare_dispatch(make_command("prepare_dispatch", {"task_id": plan.data["task_id"], "executor_profile_ref": "fake_codex", "run_contract_ref": run_contract.data["artifact_id"], "session_scaffold_ref": session_scaffold.data["artifact_id"]}, idempotency_key="dispatch:cap:1"))
+        finally:
+            control_plane.store.close()
+            bad_tmpdir.cleanup()
+
+    def test_checkpoint_is_idempotent_and_supersedes_previous_baseline(self) -> None:
+        plan, _, plan_revision_id, _, _, _ = self._bootstrap_ready_task()
+        checkpoint_1 = self.control_plane.write_checkpoint(
+            make_command("write_checkpoint", {"plan_revision_id": plan_revision_id, "event_log_cursor": 0}, idempotency_key="checkpoint:idem:1")
+        )
+        checkpoint_1_repeat = self.control_plane.write_checkpoint(
+            make_command("write_checkpoint", {"plan_revision_id": plan_revision_id, "event_log_cursor": 0}, idempotency_key="checkpoint:idem:2")
+        )
+        self.assertEqual(checkpoint_1.data["checkpoint_id"], checkpoint_1_repeat.data["checkpoint_id"])
+
+        self.control_plane.store.publish_pending_outbox()
+        checkpoint_2 = self.control_plane.write_checkpoint(
+            make_command("write_checkpoint", {"plan_revision_id": plan_revision_id}, idempotency_key="checkpoint:idem:3")
+        )
+        first = self.control_plane.store.get_checkpoint(checkpoint_1.data["checkpoint_id"])
+        second = self.control_plane.store.get_checkpoint(checkpoint_2.data["checkpoint_id"])
+        self.assertEqual("superseded", first["status"])
+        self.assertEqual(checkpoint_2.data["checkpoint_id"], first["superseded_by_ref"])
+        self.assertEqual("active", second["status"])
+
+    def test_stop_requests_do_not_mark_run_stopped(self) -> None:
+        plan, task_id, _, _, run_contract, session_scaffold = self._bootstrap_ready_task()
+        dispatch = self.control_plane.prepare_dispatch(make_command("prepare_dispatch", {"task_id": task_id, "executor_profile_ref": "fake_codex", "run_contract_ref": run_contract.data["artifact_id"], "session_scaffold_ref": session_scaffold.data["artifact_id"]}, idempotency_key="dispatch:stop:1"))
+        run_id = dispatch.data["run_id"]
+        self.control_plane.adapter.seed_run(run_id, launch_result="launched", poll_state="running")
+        self.control_plane.launch_run(make_command("launch_run", {"dispatch_intent_id": dispatch.data["dispatch_intent_id"]}, idempotency_key="launch:stop:1"))
+        self.control_plane.reconcile_once(make_command("reconcile_once", {"plan_revision_id": plan.data["plan_revision_id"]}, idempotency_key="reconcile:stop:1"))
+
+        self.control_plane.request_soft_cancel(make_command("request_soft_cancel", {"run_id": run_id}, idempotency_key=f"soft_cancel:{run_id}:1"))
+        run_after_soft = self.control_plane.store.get_runtime_object(run_id)
+        self.assertEqual("running", run_after_soft["status"])
+        self.assertIsNotNone(run_after_soft["soft_cancel_requested_at"])
+
+        self.control_plane.request_hard_kill(make_command("request_hard_kill", {"run_id": run_id}, idempotency_key=f"hard_kill:{run_id}:1"))
+        run_after_hard = self.control_plane.store.get_runtime_object(run_id)
+        self.assertEqual("running", run_after_hard["status"])
+        self.assertIsNotNone(run_after_hard["hard_kill_requested_at"])
+
+    def test_rehydrate_and_reassign_when_restore_unavailable(self) -> None:
+        rehydrate_tmpdir = TemporaryDirectory()
+        control_plane = build_fake_control_plane(rehydrate_tmpdir, adapter=RestoreUnavailableAdapter())
+        try:
+            submit = control_plane.submit_user_input(make_command("submit_user_input", {"source": "user", "content": "rehydrate"}, idempotency_key="input:rehydrate:1"))
+            directive = control_plane.compile_directive(make_command("compile_directive", {"raw_input_ref": submit.data["raw_input_id"]}, idempotency_key="directive:rehydrate:1"))
+            plan = control_plane.compile_plan(make_command("compile_plan", {"directive_id": directive.data["directive_id"]}, idempotency_key="plan:rehydrate:1"))
+            task_id = plan.data["task_id"]
+            control_plane.qualify_task(make_command("qualify_task", {"task_id": task_id, "plan_revision_id": plan.data["plan_revision_id"], "phase_id": plan.data["phase_id"]}, idempotency_key="qualify:rehydrate:1"))
+            batch = control_plane.prepare_compilation_batch(make_command("prepare_compilation_batch", {"trigger_ref": task_id}, idempotency_key="batch:rehydrate:1"))
+            run_contract = control_plane.compile_run_contract(make_command("compile_run_contract", {"compilation_batch_id": batch.data["compilation_batch_id"], "task_id": task_id}, idempotency_key="run_contract:rehydrate:1"))
+            session_scaffold = control_plane.compile_session_scaffold(make_command("compile_session_scaffold", {"compilation_batch_id": batch.data["compilation_batch_id"], "task_id": task_id}, idempotency_key="session_scaffold:rehydrate:1"))
+            dispatch = control_plane.prepare_dispatch(make_command("prepare_dispatch", {"task_id": task_id, "executor_profile_ref": "fake_codex", "run_contract_ref": run_contract.data["artifact_id"], "session_scaffold_ref": session_scaffold.data["artifact_id"], "start_sla_expires_at": "0000-00-00T00:00:00+00:00"}, idempotency_key="dispatch:rehydrate:1"))
+            control_plane.adapter.seed_run(dispatch.data["run_id"], launch_result="launched", poll_state="unknown")
+            control_plane.launch_run(make_command("launch_run", {"dispatch_intent_id": dispatch.data["dispatch_intent_id"]}, idempotency_key="launch:rehydrate:1"))
+
+            reconcile = control_plane.reconcile_once(make_command("reconcile_once", {"plan_revision_id": plan.data["plan_revision_id"]}, idempotency_key="reconcile:rehydrate:1"))
+            self.assertEqual(1, reconcile.data["reassigned_runs"])
+            dispatches = [item for item in control_plane.store.list_runtime_objects(RuntimeObjectType.DISPATCH_INTENT.value) if item["task_id"] == task_id]
+            replacement = [item for item in dispatches if item["object_id"] != dispatch.data["dispatch_intent_id"]][0]
+            scaffold = control_plane.artifact_store.read_payload("session_scaffold", replacement["session_scaffold_ref"])
+            self.assertTrue(scaffold["recovery_resume_manifest"]["evidence_gap"])
+        finally:
+            control_plane.store.close()
+            rehydrate_tmpdir.cleanup()
+
+    def test_late_exit_does_not_override_replacement_dispatch_state(self) -> None:
+        rehydrate_tmpdir = TemporaryDirectory()
+        control_plane = build_fake_control_plane(rehydrate_tmpdir, adapter=RestoreUnavailableAdapter())
+        try:
+            submit = control_plane.submit_user_input(make_command("submit_user_input", {"source": "user", "content": "late exit"}, idempotency_key="input:late:1"))
+            directive = control_plane.compile_directive(make_command("compile_directive", {"raw_input_ref": submit.data["raw_input_id"]}, idempotency_key="directive:late:1"))
+            plan = control_plane.compile_plan(make_command("compile_plan", {"directive_id": directive.data["directive_id"]}, idempotency_key="plan:late:1"))
+            task_id = plan.data["task_id"]
+            control_plane.qualify_task(make_command("qualify_task", {"task_id": task_id, "plan_revision_id": plan.data["plan_revision_id"], "phase_id": plan.data["phase_id"]}, idempotency_key="qualify:late:1"))
+            batch = control_plane.prepare_compilation_batch(make_command("prepare_compilation_batch", {"trigger_ref": task_id}, idempotency_key="batch:late:1"))
+            run_contract = control_plane.compile_run_contract(make_command("compile_run_contract", {"compilation_batch_id": batch.data["compilation_batch_id"], "task_id": task_id}, idempotency_key="run_contract:late:1"))
+            session_scaffold = control_plane.compile_session_scaffold(make_command("compile_session_scaffold", {"compilation_batch_id": batch.data["compilation_batch_id"], "task_id": task_id}, idempotency_key="session_scaffold:late:1"))
+            dispatch = control_plane.prepare_dispatch(make_command("prepare_dispatch", {"task_id": task_id, "executor_profile_ref": "fake_codex", "run_contract_ref": run_contract.data["artifact_id"], "session_scaffold_ref": session_scaffold.data["artifact_id"], "start_sla_expires_at": "0000-00-00T00:00:00+00:00"}, idempotency_key="dispatch:late:1"))
+            control_plane.adapter.seed_run(dispatch.data["run_id"], launch_result="launched", poll_state="unknown")
+            control_plane.launch_run(make_command("launch_run", {"dispatch_intent_id": dispatch.data["dispatch_intent_id"]}, idempotency_key="launch:late:1"))
+            control_plane.reconcile_once(make_command("reconcile_once", {"plan_revision_id": plan.data["plan_revision_id"]}, idempotency_key="reconcile:late:1"))
+
+            original_run_id = dispatch.data["run_id"]
+            control_plane.report_run_exit(make_command("report_run_exit", {"run_id": original_run_id, "exit_status": "failed"}, idempotency_key="run_exit:late:1"))
+            task = control_plane.store.get_runtime_object(task_id)
+            self.assertEqual("dispatching", task["status"])
+        finally:
+            control_plane.store.close()
+            rehydrate_tmpdir.cleanup()
 
 
 if __name__ == "__main__":

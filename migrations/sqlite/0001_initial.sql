@@ -61,8 +61,13 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     plan_revision_id TEXT,
     event_log_cursor INTEGER NOT NULL,
     summary_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    superseded_by_ref TEXT,
     created_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_checkpoints_plan_status_created
+    ON checkpoints(plan_revision_id, status, created_at);
 
 CREATE TABLE IF NOT EXISTS compiled_artifact_metadata (
     artifact_id TEXT PRIMARY KEY,

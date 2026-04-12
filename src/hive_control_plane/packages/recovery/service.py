@@ -45,6 +45,8 @@ class RecoveryHandler(CommandSupport):
                 related["status"] = "recovery_pending"
             elif related["object_type"] == RuntimeObjectType.AGENT_RUN.value:
                 related["status"] = "recovery_pending"
+                related["live_certainty"] = "unknown"
+                related["latest_recovery_action_id"] = recovery_id
             elif related["object_type"] == RuntimeObjectType.TASK.value:
                 if command.payload["recovery_reason"] in {"launch_ambiguity", "start_sla_timeout", "stale_reserved_lock"}:
                     related["status"] = "ready"

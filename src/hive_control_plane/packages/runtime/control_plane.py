@@ -28,7 +28,13 @@ class HiveControlPlane:
         self.acceptance = AcceptanceHandler(context)
         self.recovery = RecoveryHandler(context)
         self.checkpointing = CheckpointHandler(context)
-        self.runtime = RuntimeHandler(context, runs=self.runs, recovery=self.recovery, checkpointing=self.checkpointing)
+        self.runtime = RuntimeHandler(
+            context,
+            runs=self.runs,
+            recovery=self.recovery,
+            checkpointing=self.checkpointing,
+            planning=self.planning,
+        )
 
     def submit_user_input(self, command: CommandEnvelope) -> CommandResult:
         return self.intake.submit_user_input(command)
@@ -69,8 +75,17 @@ class HiveControlPlane:
     def acknowledge_run_started(self, command: CommandEnvelope) -> CommandResult:
         return self.runs.acknowledge_run_started(command)
 
+    def record_heartbeat_observation(self, command: CommandEnvelope) -> CommandResult:
+        return self.runs.record_heartbeat_observation(command)
+
     def report_run_exit(self, command: CommandEnvelope) -> CommandResult:
         return self.runs.report_run_exit(command)
+
+    def request_soft_cancel(self, command: CommandEnvelope) -> CommandResult:
+        return self.runs.request_soft_cancel(command)
+
+    def request_hard_kill(self, command: CommandEnvelope) -> CommandResult:
+        return self.runs.request_hard_kill(command)
 
     def submit_handoff(self, command: CommandEnvelope) -> CommandResult:
         return self.acceptance.submit_handoff(command)
@@ -80,6 +95,9 @@ class HiveControlPlane:
 
     def start_recovery(self, command: CommandEnvelope) -> CommandResult:
         return self.recovery.start_recovery(command)
+
+    def rehydrate_and_reassign(self, command: CommandEnvelope) -> CommandResult:
+        return self.runtime.rehydrate_and_reassign(command)
 
     def write_checkpoint(self, command: CommandEnvelope) -> CommandResult:
         return self.checkpointing.write_checkpoint(command)

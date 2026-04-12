@@ -2,14 +2,15 @@
 
 ## 当前实现范围
 
-本仓当前实现 `Hive-Design` 中已收口的 `MVP + vNext Phase 1`：
+本仓当前实现 `Hive-Design` 中已收口的 `MVP + vNext Phase 1`，并补入 `Phase 2 Recovery` 的最小 host-side fallback 闭环：
 
 - 仓库目录按蓝图重组到 `config/`、`migrations/sqlite/`、`schemas/canonical/`、`src/hive_control_plane/packages/*`
 - `runtime_objects`、`compiled_artifact_metadata`、`compilation_batches`、`checkpoints` 形成 durable baseline
 - command surface 覆盖 `submit_user_input` 到 `request_context_reset`
-- 已补齐 `report_run_exit`、`start_recovery`、`reconcile_once`、`request_context_reset`
+- 已补齐 `report_run_exit`、`record_heartbeat_observation`、`request_soft_cancel`、`request_hard_kill`、`start_recovery`、`rehydrate_and_reassign`、`reconcile_once`、`request_context_reset`
 - `run_contract` 与 `session_scaffold` 已进入 compile -> pointer -> dispatch 主链
 - `Codex-first` adapter 改为真实最小集成；`fake adapter` 保持确定性回归
+- `activate_compiled_artifacts` 已收口为单一 activate transaction，不再在 `ChangeSet` 外先改 metadata / batch 状态
 
 明确未做：
 
@@ -100,10 +101,14 @@ authoritative truth 仍然是 `runtime_objects`；artifact / scaffold / dossier 
 - `prepare_dispatch`
 - `launch_run`
 - `acknowledge_run_started`
+- `record_heartbeat_observation`
 - `report_run_exit`
+- `request_soft_cancel`
+- `request_hard_kill`
 - `submit_handoff`
 - `run_acceptance`
 - `start_recovery`
+- `rehydrate_and_reassign`
 - `write_checkpoint`
 - `reconcile_once`
 - `request_context_reset`
@@ -119,9 +124,9 @@ authoritative truth 仍然是 `runtime_objects`；artifact / scaffold / dossier 
    - metadata 状态为 `compiled_pending_activation`
 2. `activate_compiled_artifacts`
    - 校验 payload 已 durable
-   - 切换 `PlanRevision` / `DispatchIntent` pointers
-   - supersede 旧 artifact
-   - 写 outbox
+   - 在同一 activate change-set 内切换 `PlanRevision` / `DispatchIntent` pointers
+   - 在同一 activate change-set 内 supersede 旧 artifact
+   - 在同一 activate change-set 内写 batch 最终状态与 outbox
 
 不允许在 payload 未落盘前切 active pointer。
 
@@ -148,7 +153,8 @@ authoritative truth 仍然是 `runtime_objects`；artifact / scaffold / dossier 
 - `poll-first, callback-optional`
 - heartbeat 由 host-side observation 推导
 - `launch_run` 先 durable marker，再触发 side effect
-- stop / kill / restore 问题继续保留在实验 backlog
+- `request_soft_cancel` / `request_hard_kill` 只表示停止请求已发出，后续仍由 poll 与证据回收判定 live/dead
+- `restore_run` 继续只作为 probe；主恢复路径默认走 `rehydrate + reassign`
 
 ## 测试覆盖
 
